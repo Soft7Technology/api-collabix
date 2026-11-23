@@ -7,6 +7,8 @@ import {
   generateAccessToken,
   comparePassword,
   hashPassword,
+  REFRESH_TOKEN_TTL_MS,
+  getRefreshTokenExpiresAt,
 } from "../../utils/auth.js";
 import { db } from "../../db/index.js";
 import { config } from "../../config/index.js";
@@ -19,9 +21,8 @@ const cookieOptions = {
   path: "/",
   domain: config.COOKIE_DOMAIN || undefined,
 };
-
-const ACCESS_COOKIE_MAX_AGE = 30 * 24 * 60 * 60 * 1000; // 30 days persistent session
-const REFRESH_COOKIE_MAX_AGE = 60 * 24 * 60 * 60 * 1000; // 60 days persistent session
+const ACCESS_COOKIE_MAX_AGE = 4 * 60 * 60 * 1000;
+const REFRESH_COOKIE_MAX_AGE = REFRESH_TOKEN_TTL_MS;
 
 export class AuthController {
   /**
@@ -145,8 +146,7 @@ export class AuthController {
       // Generate Refresh Token
       const rawRefreshToken = crypto.randomBytes(40).toString("hex");
       const rfHash = hashToken(rawRefreshToken);
-      const rfExpires = new Date();
-      rfExpires.setDate(rfExpires.getDate() + 30);
+      const rfExpires = getRefreshTokenExpiresAt();
 
       // Save refresh token in DB
       await db.query(
@@ -226,8 +226,7 @@ export class AuthController {
       // Generate Refresh Token
       const rawRefreshToken = crypto.randomBytes(40).toString("hex");
       const rfHash = hashToken(rawRefreshToken);
-      const rfExpires = new Date();
-      rfExpires.setDate(rfExpires.getDate() + 30);
+      const rfExpires = getRefreshTokenExpiresAt();
 
       // Save refresh token in DB
       await db.query(
@@ -750,7 +749,7 @@ export class AuthController {
 
       const isValid = await RazorpayService.verifyRazorpayWebhookSignature(
         req.body,
-        signature
+        signature,
       );
 
       if (!isValid) {
@@ -762,26 +761,37 @@ export class AuthController {
         });
         return;
       }
+      const eventId = req.headers["x-razorpay-event-id"];
 
+      if (typeof eventId !== "string" || !eventId.trim()) {
+        return res.status(400).json({
+          error: { message: "Missing Razorpay event ID." },
+        });
+      }
       const payload = JSON.parse(req.body.toString("utf8"));
 
       console.log("Razorpay webhook:", payload.event);
 
-      await AuthService.handleRazorpayWebhook(payload);
+      await AuthService.handleRazorpayWebhook(payload, eventId);
 
       res.status(200).json({
         success: true,
       });
-    } catch (error: any) {
-      console.error("Razorpay webhook error:", error);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid webhook JSON payload.",
+        });
+      }
 
-      res.status(500).json({
-        error: {
-          message: "Webhook processing failed.",
-          status: 500,
-        },
+      console.error("Razorpay webhook processing failed:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to process Razorpay webhook.",
       });
-    } 
+    }
   }
 
   /**

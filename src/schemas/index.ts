@@ -159,34 +159,87 @@ export const updateOrganizationSchema = z.object({
   }),
 });
 
+
+// SMTP validation schemas
+
+const smtpEncryptionSchema = z.enum([
+  "SSL",
+  "TLS (Recommended)",
+]);
+
+const smtpPortSchema = z
+  .number()
+  .int("SMTP port must be an integer")
+  .min(1, "SMTP port must be at least 1")
+  .max(65535, "SMTP port cannot exceed 65535");
+
+const smtpEmailSchema = z.string().email("Invalid email address");
+
+const smtpOptionalEmailSchema = z
+  .string()
+  .email("Invalid email address")
+  .or(z.literal(""))
+  .optional();
+
+const smtpSettingsFields = {
+  provider: z.string().trim().min(1, "Email provider is required"),
+  encryption: smtpEncryptionSchema,
+  host: z.string().trim().min(1, "SMTP host is required").max(255),
+  port: smtpPortSchema,
+  username: z.string().trim(),
+  fromName: z.string().trim().min(1, "From Name is required").max(100),
+  fromEmail: smtpEmailSchema,
+  replyTo: smtpOptionalEmailSchema,
+  testRecipient: smtpEmailSchema,
+};
+
 export const updateSmtpSchema = z.object({
-  body: z.object({
-    provider: z.string().min(1, "Email provider is required"),
-    encryption: z.string().min(1, "Encryption method is required"),
-    host: z.string().min(1, "SMTP host is required"),
-    port: z.number().int().positive("SMTP port must be a positive integer"),
-    username: z.string().min(1, "Username is required"),
-    password: z.string().min(1, "Password is required"),
-    fromName: z.string().min(1, "From Name is required"),
-    fromEmail: z.string().email("Valid From Email is required"),
-    replyTo: z.string().optional().default(""),
-    testRecipient: z.string().optional().default(""),
-  }),
+  body: z
+    .object({
+      ...smtpSettingsFields,
+      password: z.string().max(1024, "Password is too long").optional(),
+    })
+    .partial()
+    .refine(
+      (data) => Object.keys(data).length > 0,
+      "At least one field must be provided",
+    ),
 });
 
 export const testSmtpSchema = z.object({
   body: z.object({
-    testRecipient: z.string().email("Valid test recipient email is required"),
-  }),
+    host: smtpSettingsFields.host,
+    port: smtpPortSchema,
+    encryption: smtpEncryptionSchema,
+    username: z.string().trim(),
+    password: z.string().max(1024).optional(),
+    fromName: smtpSettingsFields.fromName,
+    fromEmail: smtpEmailSchema,
+    testRecipient: smtpEmailSchema,
+  }).refine(
+    (data) => Boolean(data.username) === Boolean(data.password),
+    {
+      message: "Both SMTP username and password must be provided for authentication",
+      path: ["password"],
+    },
+  ),
 });
 
+
+
 export const updateWhatsAppSchema = z.object({
-  body: z.object({
-    enabled: z.boolean(),
-    phoneNumber: z.string().optional().default(""),
-    apiKey: z.string().optional().default(""),
-  }),
+  body: z
+    .object({
+      enabled: z.boolean().optional(),
+      phoneNumber: z.string().optional(),
+      apiKey: z.string().max(1024).optional(),
+    })
+    .refine(
+      (data) => Object.keys(data).length > 0,
+      "At least one field must be provided",
+    ),
 });
+
 
 // Repository and Git Schemas
 export const createRepositorySchema = z.object({
@@ -392,7 +445,99 @@ export const reviewWorkReportSchema = z.object({
     comment: z.string().optional().default(""),
   }),
 });
+// Monitoring validation schemas
 
+const validDateString = z.string().refine(
+  (value) => !Number.isNaN(Date.parse(value)),
+  "Invalid date",
+);
 
+export const startMonitoringSessionSchema = z.object({
+  body: z.object({
+    device_uuid: z.string().max(255).optional(),
+  }),
+});
 
+export const stopMonitoringSessionSchema = z.object({
+  body: z.object({
+    session_id: z.string().min(1, "Session ID is required"),
+  }),
+});
+
+export const heartbeatMonitoringSessionSchema = z.object({
+  body: z.object({
+    session_id: z.string().min(1, "Session ID is required"),
+    active_app: z.string().max(255).optional(),
+    active_domain: z.string().max(255).optional(),
+    window_title: z.string().max(1000).optional(),
+  }),
+});
+
+export const getMonitoringScreenshotsSchema = z.object({
+  query: z.object({
+    startDate: validDateString.optional(),
+    endDate: validDateString.optional(),
+    userId: z.string().min(1).optional(),
+    limit: z.string().regex(/^[1-9]\d{0,4}$/, "Invalid limit").optional(),
+  }),
+});
+
+export const deleteMonitoringScreenshotSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Screenshot ID is required"),
+  }),
+});
+
+export const uploadMonitoringScreenshotSchema = z.object({
+  body: z.object({
+    status: z.enum(["active", "inactive", "idle"]).optional(),
+    captured_at: validDateString.optional(),
+  }),
+});
+// Leave validation schemas
+
+const leaveDateSchema = z.string().min(1, "Date is required").refine(
+  (value) => !Number.isNaN(Date.parse(value)),
+  "Invalid date",
+);
+
+export const getLeavesSchema = z.object({
+  query: z.object({
+    memberId: z.string().min(1).optional(),
+  }),
+});
+
+export const createLeaveSchema = z.object({
+  body: z.object({
+    memberId: z.string().min(1, "Member ID is required"),
+    type: z.string().trim().min(1, "Leave type is required").max(100),
+    startDate: leaveDateSchema,
+    endDate: leaveDateSchema,
+    reason: z.string().max(2000).optional(),
+    attachmentUrl: z.string().max(2048).optional(),
+    attachmentName: z.string().max(255).optional(),
+  }).refine(
+    (data) => Date.parse(data.endDate) >= Date.parse(data.startDate),
+    {
+      message: "End date must be on or after start date",
+      path: ["endDate"],
+    },
+  ),
+});
+
+export const updateLeaveStatusSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Leave ID is required"),
+  }),
+  body: z.object({
+    status: z.enum(["APPROVED", "REJECTED"]),
+  }),
+});
+
+export const deleteLeaveSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Leave ID is required"),
+  }),
+});
+// Leave validation schemas
 
