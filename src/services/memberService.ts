@@ -3,6 +3,7 @@ import { db, pool } from "../db/index.js";
 import { hashToken } from "./authService.js";
 import { emailService } from "./emailService.js";
 import { config } from "../config/index.js";
+import { DateRange, nextDate } from "../utils/dateRange.js";
 
 export interface TeamMemberInput {
   name: string;
@@ -23,10 +24,7 @@ export class MemberService {
       organizationId?: string | null;
       isSuperAdmin?: boolean;
     },
-    dateRange?: {
-      startDate?: string;
-      endDate?: string;
-    },
+    dateRange?: DateRange,
     departmentId?: string,
   ) {
     if (!organizationId) {
@@ -34,21 +32,20 @@ export class MemberService {
     }
 
     const params: any[] = [organizationId];
-    let dateCondition = "";
-
+    const dateConditions: string[] = [];
     if (dateRange?.startDate) {
-      const start = dateRange.startDate;
-      const end = dateRange.endDate || start;
-
-      params.push(start, end);
-
-      const startIdx = params.length - 1;
-      const endIdx = params.length;
-
-      dateCondition = `(sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date >= $${startIdx}::date AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date <= $${endIdx}::date`;
-    } else {
-      dateCondition = `(sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date`;
+      params.push(dateRange.startDate);
+      dateConditions.push(`sl.captured_at >= ($${params.length}::date::timestamp AT TIME ZONE 'Asia/Kolkata')`);
     }
+    if (dateRange?.endDate) {
+      params.push(nextDate(dateRange.endDate));
+      dateConditions.push(`sl.captured_at < ($${params.length}::date::timestamp AT TIME ZONE 'Asia/Kolkata')`);
+    }
+    if (dateConditions.length === 0) {
+      dateConditions.push(`sl.captured_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')`);
+      dateConditions.push(`sl.captured_at < ((date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') + INTERVAL '1 day') AT TIME ZONE 'Asia/Kolkata')`);
+    }
+    const dateCondition = dateConditions.join(" AND ");
 
     let queryStr = `
     SELECT u.*, d.name as department_name, sys_role.name as system_role_name, sys_role.rank as system_role_rank,
