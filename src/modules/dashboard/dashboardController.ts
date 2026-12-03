@@ -429,7 +429,21 @@ export class DashboardController {
   ) {
     try {
       const { id } = req.params;
-      const { status, rejectionReason } = req.body;
+      const { rejectionReason } = req.body;
+      const rawStatus =
+        typeof req.body.status === "string"
+          ? req.body.status.trim().toUpperCase()
+          : "";
+      const status: "APPROVED" | "REJECTED" | null =
+        rawStatus === "ACCEPT"
+          ? "APPROVED"
+          : rawStatus === "REJECT"
+            ? "REJECTED"
+            : rawStatus === "APPROVED"
+              ? "APPROVED"
+              : rawStatus === "REJECTED"
+                ? "REJECTED"
+                : null;
       const userCtx = req.user;
 
       if (
@@ -456,7 +470,7 @@ export class DashboardController {
         return;
       }
 
-      if (!["APPROVED", "REJECTED"].includes(status)) {
+      if (status === null) {
         res.status(400).json({
           error: {
             message: "Status must be APPROVED or REJECTED.",
