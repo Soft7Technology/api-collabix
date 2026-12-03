@@ -552,7 +552,17 @@ export const updateLeaveStatusSchema = z.object({
     id: z.string().min(1, "Leave ID is required"),
   }),
   body: z.object({
-    status: z.enum(["APPROVED", "REJECTED"]),
+    status: z.preprocess(
+      (value) => {
+        if (typeof value !== "string") return value;
+        const normalized = value.trim().toUpperCase();
+        if (normalized === "ACCEPT") return "APPROVED";
+        if (normalized === "REJECT") return "REJECTED";
+        return normalized;
+      },
+      z.enum(["APPROVED", "REJECTED"]),
+    ),
+    rejectionReason: z.string().trim().max(2000).optional(),
   }),
 });
 
