@@ -1,5 +1,6 @@
 import { db, pool } from "../db/index.js";
 import { ProjectService } from "./projectService.js";
+import { DateRange, nextDate } from "../utils/dateRange.js";
 
 function getTodayIST(): string {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
@@ -30,6 +31,7 @@ export class TaskService {
       organizationId?: string | null;
       isSuperAdmin?: boolean;
     },
+    dateRange: DateRange = {},
   ) {
     if (userCtx && !userCtx.organizationId && !userCtx.isSuperAdmin) {
       return [];
@@ -51,13 +53,22 @@ export class TaskService {
       params.push(projectId);
     }
 
+    if (dateRange.startDate) {
+      conditions.push(`due_date >= $${index++}`);
+      params.push(dateRange.startDate);
+    }
+    if (dateRange.endDate) {
+      conditions.push(`due_date <= $${index++}`);
+      params.push(dateRange.endDate);
+    }
+
     if (userCtx && userCtx.roleRank > 2) {
       const visibleProjects = await ProjectService.getAll(userCtx);
       const visibleProjectIds = visibleProjects.map((p) => p.id);
       if (visibleProjectIds.length === 0) {
         return []; // No visible projects -> no tasks
       }
-      conditions.push(`project_id = ANY($${index++})`);
+      conditions.push(`project_id = ANY($${index})`);
       params.push(visibleProjectIds);
     }
 
@@ -78,6 +89,7 @@ export class TaskService {
         created_at,
         updated_at,
         sprint_id,
+        completed_at,
         ...rest
       } = r;
 
@@ -91,8 +103,61 @@ export class TaskService {
         createdAt: created_at,
         updatedAt: updated_at,
         sprintId: sprint_id,
+        completedAt: completed_at,
       };
     });
+  }
+
+  static async getCompletedAnalytics(
+    dateRange: DateRange,
+    userCtx?: {
+      id: string;
+      roleName: string;
+      roleRank: number;
+      departmentId: string | null;
+      organizationId?: string | null;
+      isSuperAdmin?: boolean;
+    },
+  ) {
+    if (userCtx && !userCtx.organizationId && !userCtx.isSuperAdmin) return { total: 0, tasks: [] };
+
+    const conditions = ["status = 'done'", "completed_at IS NOT NULL"];
+    const params: any[] = [];
+    let index = 1;
+    if (userCtx?.organizationId) {
+      conditions.push(`organization_id = $${index++}`);
+      params.push(userCtx.organizationId);
+    }
+    if (dateRange.startDate) {
+      conditions.push(`completed_at >= ($${index++}::date::timestamp AT TIME ZONE 'UTC')`);
+      params.push(dateRange.startDate);
+    }
+    if (dateRange.endDate) {
+      conditions.push(`completed_at < ($${index++}::date::timestamp AT TIME ZONE 'UTC')`);
+      params.push(nextDate(dateRange.endDate));
+    }
+    if (userCtx && userCtx.roleRank > 2) {
+      const visibleProjects = await ProjectService.getAll(userCtx);
+      const visibleProjectIds = visibleProjects.map((p) => p.id);
+      if (visibleProjectIds.length === 0) return { total: 0, tasks: [] };
+      conditions.push(`project_id = ANY($${index})`);
+      params.push(visibleProjectIds);
+    }
+    const { rows } = await db.query(
+      `SELECT id, title, status, project_id, due_date, completed_at FROM tasks WHERE ${conditions.join(" AND ")} ORDER BY completed_at DESC;`,
+      params,
+    );
+    return {
+      total: rows.length,
+      tasks: rows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        status: row.status,
+        projectId: row.project_id,
+        dueDate: row.due_date || "",
+        completedAt: row.completed_at,
+      })),
+    };
   }
 
   static async getById(
@@ -132,6 +197,7 @@ export class TaskService {
       createdAt: r.created_at,
       updatedAt: r.updated_at,
       sprintId: r.sprint_id,
+      completedAt: r.completed_at,
     };
 
     if (userCtx && userCtx.roleRank > 2) {
@@ -179,8 +245,8 @@ export class TaskService {
       await client.query("BEGIN");
 
       const { rows } = await client.query(
-        `INSERT INTO tasks (id, title, description, status, priority, assignee_id, project_id, due_date, start_date, is_start_date_auto, created_at, updated_at, sprint_id, organization_id, attachments)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb)
+        `INSERT INTO tasks (id, title, description, status, priority, assignee_id, project_id, due_date, start_date, is_start_date_auto, created_at, updated_at, sprint_id, organization_id, attachments, completed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16)
          RETURNING *;`,
         [
           id,
@@ -198,6 +264,7 @@ export class TaskService {
           task.sprintId || null,
           organizationId || null,
           JSON.stringify(task.attachments || []),
+          task.status === "done" ? createdAt : null,
         ],
       );
 
@@ -226,6 +293,7 @@ export class TaskService {
         created_at,
         updated_at,
         sprint_id,
+        completed_at,
         ...rest
       } = created;
 
@@ -239,6 +307,7 @@ export class TaskService {
         createdAt: created_at,
         updatedAt: updated_at,
         sprintId: sprint_id,
+        completedAt: completed_at,
       };
     } catch (error) {
       await client.query("ROLLBACK");
@@ -280,10 +349,11 @@ export class TaskService {
       await client.query("BEGIN");
 
       const oldTaskRes = await client.query(
-        "SELECT project_id FROM tasks WHERE id = $1;",
+        "SELECT project_id, status FROM tasks WHERE id = $1;",
         [id],
       );
       const oldProjectId = oldTaskRes.rows[0]?.project_id;
+      const oldStatus = oldTaskRes.rows[0]?.status;
 
       const fieldsToUpdate: string[] = [];
       const values: any[] = [];
@@ -319,6 +389,10 @@ export class TaskService {
       if (patch.status !== undefined) {
         fieldsToUpdate.push(`status = $${index++}`);
         values.push(patch.status);
+      }
+      if (patch.status !== undefined && patch.status !== oldStatus) {
+        fieldsToUpdate.push(`completed_at = $${index++}`);
+        values.push(patch.status === "done" ? new Date().toISOString() : null);
       }
       if (patch.priority !== undefined) {
         fieldsToUpdate.push(`priority = $${index++}`);
@@ -398,6 +472,7 @@ export class TaskService {
         created_at,
         updated_at,
         sprint_id,
+        completed_at,
         ...rest
       } = updated;
 
@@ -409,6 +484,7 @@ export class TaskService {
         createdAt: created_at,
         updatedAt: updated_at,
         sprintId: sprint_id,
+        completedAt: completed_at,
       };
     } catch (error) {
       await client.query("ROLLBACK");

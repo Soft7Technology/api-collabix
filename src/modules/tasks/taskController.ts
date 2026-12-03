@@ -5,7 +5,7 @@ import { DashboardService } from "../../services/dashboardService.js";
 export class TaskController {
   static async getAll(req: Request, res: Response, next: NextFunction) {
     try {
-      const { projectId } = req.query;
+      const { projectId, startDate, endDate } = req.query;
       const userCtx = req.user
         ? {
             id: req.user.id,
@@ -16,8 +16,33 @@ export class TaskController {
             isSuperAdmin: req.user.is_super_admin || false,
           }
         : undefined;
-      const tasks = await TaskService.getAll(projectId as string, userCtx);
+      const tasks = await TaskService.getAll(projectId as string, userCtx, {
+        startDate: startDate as string | undefined,
+        endDate: endDate as string | undefined,
+      });
       res.json(tasks);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getCompletedAnalytics(req: Request, res: Response, next: NextFunction) {
+    try {
+      const userCtx = req.user
+        ? {
+            id: req.user.id,
+            roleName: req.user.role_name || "Teammates",
+            roleRank: req.user.role_rank || 4,
+            departmentId: req.user.department_id || null,
+            organizationId: req.user.organization_id || null,
+            isSuperAdmin: req.user.is_super_admin || false,
+          }
+        : undefined;
+      const data = await TaskService.getCompletedAnalytics({
+        startDate: req.query.startDate as string | undefined,
+        endDate: req.query.endDate as string | undefined,
+      }, userCtx);
+      res.json(data);
     } catch (error) {
       next(error);
     }

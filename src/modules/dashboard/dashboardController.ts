@@ -123,6 +123,10 @@ export class DashboardController {
       const activity = await DashboardService.getActivityItems(
         req.user?.organization_id || null,
         userCtx,
+        {
+          startDate: req.query.startDate as string | undefined,
+          endDate: req.query.endDate as string | undefined,
+        },
       );
       res.json(activity);
     } catch (error) {

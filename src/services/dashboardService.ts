@@ -1,5 +1,6 @@
 import { db } from "../db/index.js";
 import { ProjectService } from "./projectService.js";
+import { DateRange, nextDate } from "../utils/dateRange.js";
 
 export class DashboardService {
   static async getSprints(
@@ -252,6 +253,7 @@ export class DashboardService {
       organizationId?: string | null;
       isSuperAdmin?: boolean;
     } | null,
+    dateRange: DateRange = {},
   ) {
     if (!organizationId) {
       return [];
@@ -265,17 +267,27 @@ export class DashboardService {
     `;
     const params: any[] = [organizationId];
 
+    if (dateRange.startDate) {
+      queryStr += ` AND a.timestamp >= $${params.length + 1}`;
+      params.push(`${dateRange.startDate}T00:00:00.000Z`);
+    }
+    if (dateRange.endDate) {
+      queryStr += ` AND a.timestamp < $${params.length + 1}`;
+      params.push(`${nextDate(dateRange.endDate)}T00:00:00.000Z`);
+    }
+
     if (userCtx && userCtx.roleRank >= 3) {
       // Get projects they are member of
       const visibleProjects = await ProjectService.getAll(userCtx);
       const visibleProjectIds = visibleProjects.map((p) => p.id);
 
-      queryStr += ` AND (a.project_id IS NULL OR a.project_id = ANY($2))`;
+      const visibleProjectParam = params.length + 1;
+      queryStr += ` AND (a.project_id IS NULL OR a.project_id = ANY($${visibleProjectParam}))`;
       params.push(visibleProjectIds);
 
       // Actor must be in same department and project
-      queryStr += ` AND u.department_id = $3 AND (u.id = $4 OR u.id IN (
-        SELECT member_id FROM project_members WHERE project_id = ANY($2)
+      queryStr += ` AND u.department_id = $${params.length + 1} AND (u.id = $${params.length + 2} OR u.id IN (
+        SELECT member_id FROM project_members WHERE project_id = ANY($${visibleProjectParam})
       ))`;
       params.push(userCtx.departmentId || null, userCtx.id);
     }

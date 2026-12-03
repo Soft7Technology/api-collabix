@@ -1,4 +1,26 @@
 import { z } from "zod";
+import { validateDateRange } from "../utils/dateRange.js";
+
+const dateRangeFields = z.object({
+  startDate: z.string().optional(),
+  endDate: z.string().optional(),
+});
+
+const withDateRangeValidation = (schema: typeof dateRangeFields) => schema.superRefine((range, ctx) => {
+  const error = validateDateRange(range);
+  if (error) {
+    const path = range.startDate && !/^\d{4}-\d{2}-\d{2}$/.test(range.startDate)
+      ? "startDate"
+      : range.endDate && !/^\d{4}-\d{2}-\d{2}$/.test(range.endDate)
+        ? "endDate"
+        : "startDate";
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: error, path: [path] });
+  }
+});
+
+export const taskDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields.extend({ projectId: z.string().optional() })) });
+export const activityDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields) });
+export const teamDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields.extend({ departmentId: z.string().optional() })) });
 
 const projectStatusEnum = z.enum([
   "active",
