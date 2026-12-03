@@ -216,6 +216,43 @@ export class MemberController {
     }
   }
 
+  static async updateManager(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { id } = req.params;
+      const { managerId } = req.body;
+      const mId = managerId && managerId !== "none" ? managerId : null;
+      const userCtx = req.user
+        ? {
+            id: req.user.id,
+            is_super_admin: req.user.is_super_admin || false,
+            role_rank: req.user.role_rank || 4,
+          }
+        : undefined;
+      const member = await MemberService.updateManager(
+        id,
+        mId,
+        req.user?.organization_id || null,
+        userCtx,
+      );
+      if (!member) {
+        res
+          .status(404)
+          .json({ error: { message: "Member not found", status: 404 } });
+        return;
+      }
+      if (req.user) {
+        await DashboardService.logActivity(
+          req.user.id,
+          "updated manager",
+          `for ${member.name}`,
+        );
+      }
+      res.json(member);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   static async delete(req: Request, res: Response, next: NextFunction) {
     try {
       const { id } = req.params;

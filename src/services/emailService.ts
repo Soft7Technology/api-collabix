@@ -11,6 +11,7 @@ export interface EmailProvider {
     startDate: string,
     endDate: string,
     status: string,
+    rejectionReason?: string,
   ): Promise<void>;
   sendLeaveRequestEmail(
     email: string,
@@ -57,13 +58,14 @@ class ConsoleEmailProvider implements EmailProvider {
     startDate: string,
     endDate: string,
     status: string,
+    rejectionReason?: string,
   ): Promise<void> {
     console.info(`\n📧 Sending leave status email to ${email}`);
     console.info(
       `--------------------------------------------------------------------------------`,
     );
     console.info(
-      `✉️  [Console Email] Leave Request for ${leaveType} (${startDate} to ${endDate}) is ${status}`,
+      `✉️  [Console Email] Leave Request for ${leaveType} (${startDate} to ${endDate}) is ${status}${rejectionReason ? ` | Reason: ${rejectionReason}` : ""}`,
     );
     console.info(
       `--------------------------------------------------------------------------------`,
@@ -201,12 +203,21 @@ class SmtpEmailProvider implements EmailProvider {
     startDate: string,
     endDate: string,
     status: string,
+    rejectionReason?: string,
   ): Promise<void> {
     try {
       const { transporter, from, fromName } =
         await getDynamicTransporter(email);
       const isApproved = status === "APPROVED";
       const statusLabel = isApproved ? "Approved" : "Rejected";
+      const escapedReason = rejectionReason
+        ? rejectionReason
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#039;")
+        : "";
       await transporter.sendMail({
         from: from,
         to: email,
@@ -228,6 +239,14 @@ class SmtpEmailProvider implements EmailProvider {
                 <td style="padding: 8px 12px; font-weight: bold; border: 1px solid #ddd; background: #fafafa;">Status:</td>
                 <td style="padding: 8px 12px; border: 1px solid #ddd; font-weight: bold; color: ${isApproved ? "#10b981" : "#ef4444"};">${statusLabel}</td>
               </tr>
+              ${
+                !isApproved && escapedReason
+                  ? `<tr>
+                <td style="padding: 8px 12px; font-weight: bold; border: 1px solid #ddd; background: #fafafa;">Reason:</td>
+                <td style="padding: 8px 12px; border: 1px solid #ddd;">${escapedReason}</td>
+              </tr>`
+                  : ""
+              }
             </table>
             <p>Thank you,</p>
             <p><strong>${fromName} Team</strong></p>

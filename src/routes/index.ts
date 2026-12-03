@@ -18,6 +18,7 @@ import {
   updateTaskSchema,
   createMemberSchema,
   updateMemberRoleSchema,
+  updateMemberManagerSchema,
   inviteMemberSchema,
   createSprintSchema,
   updateSprintSchema,
@@ -45,7 +46,6 @@ import {
   getLeavesSchema,
   createLeaveSchema,
   updateLeaveStatusSchema,
-  deleteLeaveSchema,
   taskDateRangeQuerySchema,
   activityDateRangeQuerySchema,
   teamDateRangeQuerySchema,
@@ -120,6 +120,12 @@ router.patch(
 router.patch(
   "/team/:id/department",
   MemberController.updateDepartment,
+);
+router.patch(
+  "/team/:id/manager",
+  requirePermission("admin:manage"),
+  validate(updateMemberManagerSchema),
+  MemberController.updateManager,
 );
 router.delete(
   "/team/:id",
@@ -239,11 +245,6 @@ router.patch(
   "/leaves/:id/status",
   validate(updateLeaveStatusSchema),
   DashboardController.updateLeaveStatus,
-);
-router.delete(
-  "/leaves/:id",
-  validate(deleteLeaveSchema),
-  DashboardController.deleteLeave,
 );
 
 router.get("/activity", validate(activityDateRangeQuerySchema), DashboardController.getActivity);

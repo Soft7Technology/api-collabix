@@ -2,12 +2,31 @@ import { db } from "../db/index.js";
 
 export interface LeaveInput {
   memberId: string;
+  managerId?: string | null;
   type: string;
   startDate: string;
   endDate: string;
   reason?: string;
   attachmentUrl?: string;
   attachmentName?: string;
+}
+
+function mapLeaveRow(r: any) {
+  return {
+    id: r.id,
+    memberId: r.member_id,
+    managerId: r.manager_id ?? null,
+    type: r.type,
+    startDate: r.start_date,
+    endDate: r.end_date,
+    status: r.status,
+    reason: r.reason,
+    attachmentUrl: r.attachment_url,
+    attachmentName: r.attachment_name,
+    reviewedBy: r.reviewed_by ?? null,
+    reviewedAt: r.reviewed_at ?? null,
+    rejectionReason: r.rejection_reason ?? null,
+  };
 }
 
 export class LeaveService {
@@ -27,17 +46,7 @@ export class LeaveService {
     const { rows } = await db.query(queryStr, params);
     const r = rows[0];
     if (!r) return null;
-    return {
-      id: r.id,
-      memberId: r.member_id,
-      type: r.type,
-      startDate: r.start_date,
-      endDate: r.end_date,
-      status: r.status,
-      reason: r.reason,
-      attachmentUrl: r.attachment_url,
-      attachmentName: r.attachment_name,
-    };
+    return mapLeaveRow(r);
   }
   static async canReview(
     leaveId: string,
@@ -54,7 +63,7 @@ export class LeaveService {
        AND employee.organization_id = $2
        AND (
          $3 = 'Admin'
-         OR ($3 = 'Manager' AND employee.manager_id = $4)
+         OR ($3 = 'Manager' AND COALESCE(l.manager_id, employee.manager_id) = $4)
        )
      LIMIT 1`,
       [leaveId, organizationId, roleName, reviewerId],
@@ -63,49 +72,93 @@ export class LeaveService {
     return rows.length > 0;
   }
   static async create(leave: LeaveInput, organizationId?: string | null) {
-    const id = `l${Date.now()}`;
-    let resolvedOrgId = organizationId;
-    if (!resolvedOrgId && leave.memberId) {
-      const uRes = await db.query(
-        "SELECT organization_id FROM users WHERE id = $1;",
-        [leave.memberId],
-      );
-      resolvedOrgId = uRes.rows[0]?.organization_id || null;
+    const empRes = await db.query(
+      `SELECT id, organization_id, manager_id, status
+       FROM users
+       WHERE id = $1
+       LIMIT 1;`,
+      [leave.memberId],
+    );
+    const employee = empRes.rows[0];
+    if (!employee) {
+      const error = new Error("Employee not found.") as any;
+      error.status = 404;
+      throw error;
     }
 
+    if (organizationId && employee.organization_id !== organizationId) {
+      const error = new Error(
+        "Employee does not belong to your organization.",
+      ) as any;
+      error.status = 403;
+      throw error;
+    }
+
+    const resolvedOrgId = organizationId || employee.organization_id || null;
+    let resolvedManagerId: string | null = employee.manager_id || null;
+
+    if (leave.managerId !== undefined && leave.managerId !== null) {
+      const trimmedManagerId = leave.managerId.trim();
+      if (trimmedManagerId) {
+        if (trimmedManagerId === leave.memberId) {
+          const error = new Error(
+            "You cannot assign yourself as the approving manager.",
+          ) as any;
+          error.status = 400;
+          throw error;
+        }
+
+        const mgrRes = await db.query(
+          `SELECT u.id
+           FROM users u
+           JOIN roles r ON u.role_id = r.id
+           WHERE u.id = $1
+             AND u.organization_id = $2
+             AND u.status = 'ACTIVE'
+             AND u.is_super_admin = false
+             AND r.name IN ('Manager', 'Admin')
+           LIMIT 1;`,
+          [trimmedManagerId, resolvedOrgId],
+        );
+
+        if (!mgrRes.rows[0]) {
+          const error = new Error(
+            "Specified manager must be an active Manager or Admin in your organization.",
+          ) as any;
+          error.status = 400;
+          throw error;
+        }
+
+        resolvedManagerId = mgrRes.rows[0].id;
+      }
+    }
+
+    const id = `l${Date.now()}`;
     const { rows } = await db.query(
-      `INSERT INTO leaves (id, member_id, type, start_date, end_date, status, reason, attachment_url, attachment_name, organization_id)
-       VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, $7, $8, $9)
+      `INSERT INTO leaves (id, member_id, manager_id, type, start_date, end_date, status, reason, attachment_url, attachment_name, organization_id)
+       VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7, $8, $9, $10)
        RETURNING *;`,
       [
         id,
         leave.memberId,
+        resolvedManagerId,
         leave.type,
         leave.startDate,
         leave.endDate,
         leave.reason || null,
         leave.attachmentUrl || null,
         leave.attachmentName || null,
-        resolvedOrgId || null,
+        resolvedOrgId,
       ],
     );
     const created = rows[0];
     if (!created) return null;
-    return {
-      id: created.id,
-      memberId: created.member_id,
-      type: created.type,
-      startDate: created.start_date,
-      endDate: created.end_date,
-      status: created.status,
-      reason: created.reason,
-      attachmentUrl: created.attachment_url,
-      attachmentName: created.attachment_name,
-    };
+    return mapLeaveRow(created);
   }
   static async getLeaveRequestRecipients(
     memberId: string,
     organizationId: string,
+    managerId?: string | null,
   ) {
     const { rows } = await db.query(
       `
@@ -129,10 +182,10 @@ export class LeaveService {
       AND TRIM(recipient.email) <> ''
       AND (
         recipient_role.name = 'Admin'
-        OR recipient.id = employee.manager_id
+        OR recipient.id = COALESCE($3, employee.manager_id)
       )
     `,
-      [memberId, organizationId],
+      [memberId, organizationId, managerId || null],
     );
 
     return rows;
@@ -172,48 +225,6 @@ export class LeaveService {
 
     if (!updated) return null;
 
-    return {
-      id: updated.id,
-      memberId: updated.member_id,
-      type: updated.type,
-      startDate: updated.start_date,
-      endDate: updated.end_date,
-      status: updated.status,
-      reason: updated.reason,
-      attachmentUrl: updated.attachment_url,
-      attachmentName: updated.attachment_name,
-      reviewedBy: updated.reviewed_by,
-      reviewedAt: updated.reviewed_at,
-      rejectionReason: updated.rejection_reason,
-    };
-  }
-
-  static async delete(
-    id: string,
-    organizationId?: string | null,
-    isSuperAdmin?: boolean,
-  ) {
-    let queryStr = `DELETE FROM leaves WHERE id = $1`;
-    const params: any[] = [id];
-    if (organizationId && !isSuperAdmin) {
-      queryStr += ` AND (organization_id = $2 OR organization_id IS NULL)`;
-      params.push(organizationId);
-    }
-    queryStr += ` RETURNING *;`;
-
-    const { rows } = await db.query(queryStr, params);
-    const deleted = rows[0];
-    if (!deleted) return null;
-    return {
-      id: deleted.id,
-      memberId: deleted.member_id,
-      type: deleted.type,
-      startDate: deleted.start_date,
-      endDate: deleted.end_date,
-      status: deleted.status,
-      reason: deleted.reason,
-      attachmentUrl: deleted.attachment_url,
-      attachmentName: deleted.attachment_name,
-    };
+    return mapLeaveRow(updated);
   }
 }

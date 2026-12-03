@@ -126,6 +126,16 @@ export const inviteMemberSchema = z.object({
     role: z.string().optional(),
     departmentId: z.string().optional().nullable(),
     projectId: z.string().optional().nullable(),
+    managerId: z.string().min(1).optional().nullable(),
+  }),
+});
+
+export const updateMemberManagerSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Member ID is required"),
+  }),
+  body: z.object({
+    managerId: z.string().min(1).nullable(),
   }),
 });
 
@@ -532,6 +542,7 @@ export const getLeavesSchema = z.object({
 export const createLeaveSchema = z.object({
   body: z.object({
     memberId: z.string().min(1, "Member ID is required"),
+    managerId: z.string().min(1, "Manager ID cannot be empty").optional().nullable(),
     type: z.string().trim().min(1, "Leave type is required").max(100),
     startDate: leaveDateSchema,
     endDate: leaveDateSchema,
@@ -563,12 +574,6 @@ export const updateLeaveStatusSchema = z.object({
       z.enum(["APPROVED", "REJECTED"]),
     ),
     rejectionReason: z.string().trim().max(2000).optional(),
-  }),
-});
-
-export const deleteLeaveSchema = z.object({
-  params: z.object({
-    id: z.string().min(1, "Leave ID is required"),
   }),
 });
 // Leave validation schemas

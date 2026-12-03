@@ -5,7 +5,6 @@ import { MeetingService } from "../../services/meetingService.js";
 import { SprintService } from "../../services/sprintService.js";
 import { MemberService } from "../../services/memberService.js";
 import { emailService } from "../../services/emailService.js";
-import { sendLeaveNotificationToManager } from "../../utils/mailer.js";
 
 export class DashboardController {
   static async getSprints(req: Request, res: Response, next: NextFunction) {
@@ -162,6 +161,7 @@ export class DashboardController {
         const recipients = await LeaveService.getLeaveRequestRecipients(
           leave.memberId,
           req.user.organization_id,
+          leave.managerId,
         );
 
         const emailResults = await Promise.allSettled(
@@ -193,83 +193,7 @@ export class DashboardController {
         );
       }
 
-      if (leave) {
-        const applicant =
-          (await MemberService.getById(
-            leave.memberId,
-            req.user?.organization_id || null,
-            userCtx
-              ? {
-                  id: userCtx.id,
-                  roleName: userCtx.role_name || "Teammates",
-                  roleRank: userCtx.role_rank || 4,
-                  departmentId: userCtx.department_id || null,
-                  organizationId: userCtx.organization_id || null,
-                  isSuperAdmin: userCtx.is_super_admin || false,
-                }
-              : undefined,
-          )) || req.user;
-
-        sendLeaveNotificationToManager({
-          applicantName: applicant?.name || "Workspace Member",
-          applicantEmail: applicant?.email || "",
-          leaveType: leave.type,
-          startDate: leave.startDate,
-          endDate: leave.endDate,
-          reason: leave.reason || leaveData.reason,
-          attachmentUrl: leave.attachmentUrl || leaveData.attachmentUrl,
-          attachmentName: leave.attachmentName || leaveData.attachmentName,
-        }).catch((err) => {
-          console.error("Failed to send leave notification email to manager:", err);
-        });
-      }
-
       res.status(201).json(leave);
-    } catch (error) {
-      next(error);
-    }
-  }
-
-  static async deleteLeave(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { id } = req.params;
-      const userCtx = req.user;
-
-      const existingLeave = await LeaveService.getById(
-        id,
-        req.user?.organization_id || null,
-      );
-      if (!existingLeave) {
-        res
-          .status(404)
-          .json({ error: { message: "Leave not found", status: 404 } });
-        return;
-      }
-
-      // Enforce teammate (rank 4) can only delete their own leave
-      if (
-        userCtx &&
-        userCtx.role_rank === 4 &&
-        existingLeave.memberId !== userCtx.id
-      ) {
-        res.status(403).json({
-          error: {
-            message: "Teammates can only cancel their own leaves",
-            status: 403,
-          },
-        });
-        return;
-      }
-
-      await LeaveService.delete(id, req.user?.organization_id || null);
-      if (req.user && existingLeave) {
-        await DashboardService.logActivity(
-          req.user.id,
-          "cancelled leave",
-          `${existingLeave.type} leave`,
-        );
-      }
-      res.json(existingLeave);
     } catch (error) {
       next(error);
     }
@@ -549,6 +473,7 @@ export class DashboardController {
             updated.startDate,
             updated.endDate,
             status,
+            status === "REJECTED" ? updated.rejectionReason || undefined : undefined,
           )
           .catch((err) => {
             console.error("Failed to send leave status email:", err);
