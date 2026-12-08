@@ -43,7 +43,7 @@ export async function authenticateUser(
 
     // Query DB to ensure user exists and is active, joining with roles and organizations
     const { rows } = await db.query(
-      `SELECT u.id, u.name, u.email, u.role_id, u.status, u.department_id, u.is_super_admin, u.organization_id, u.can_create_tasks,
+      `SELECT u.id, u.name, u.email, u.role_id, u.status, u.department_id, u.manager_id, u.is_super_admin, u.organization_id, u.can_create_tasks,
               d.name as department_name,
               r.name as role_name, r.rank as role_rank,
               o.name as org_name, COALESCE(o.plan, 'Pro') as org_plan, o.subscription_status, o.trial_ends_at, o.is_approved as org_is_approved, o.timezone, o.created_at as org_created_at
@@ -94,6 +94,7 @@ export async function authenticateUser(
       can_create_tasks: !!user.can_create_tasks,
       department_id: user.department_id,
       department_name: user.department_name,
+      manager_id: user.manager_id || null,
       is_super_admin: user.is_super_admin,
       organization_id: user.organization_id,
       organization: user.organization_id

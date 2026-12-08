@@ -11,7 +11,8 @@
     "clean": "rimraf dist",
     "seed-admin": "tsx --env-file=.env src/db/scripts/seed-super-admin.ts",
     "db:migrate": "tsx --env-file=.env src/db/scripts/run-migrations.ts",
-    "lint": "eslint src"
+    "lint": "eslint src",
+    "test": "tsx --test src/utils/dateRange.test.ts"
 
   },
   "dependencies": {

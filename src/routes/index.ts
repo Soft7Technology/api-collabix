@@ -18,6 +18,7 @@ import {
   updateTaskSchema,
   createMemberSchema,
   updateMemberRoleSchema,
+  updateMemberManagerSchema,
   inviteMemberSchema,
   createSprintSchema,
   updateSprintSchema,
@@ -45,7 +46,9 @@ import {
   getLeavesSchema,
   createLeaveSchema,
   updateLeaveStatusSchema,
-  deleteLeaveSchema,
+  taskDateRangeQuerySchema,
+  activityDateRangeQuerySchema,
+  teamDateRangeQuerySchema,
 } from "../schemas/index.js";
 import { RepositoryController } from "../modules/system/repositoryController.js";
 import { GithubController } from "../modules/system/githubController.js";
@@ -84,14 +87,15 @@ router.patch("/discussions/:id/resolve", DiscussionController.toggleResolve);
 router.delete("/discussions/:id", DiscussionController.delete);
 
 // Tasks routes
-router.get("/tasks", TaskController.getAll);
+router.get("/tasks", validate(taskDateRangeQuerySchema), TaskController.getAll);
+router.get("/tasks/analytics/completed", validate(activityDateRangeQuerySchema), TaskController.getCompletedAnalytics);
 router.get("/tasks/:id", TaskController.getById);
 router.post("/tasks", validate(createTaskSchema), TaskController.create);
 router.patch("/tasks/:id", validate(updateTaskSchema), TaskController.update);
 router.delete("/tasks/:id", TaskController.delete);
 
 // Team members routes
-router.get("/team", MemberController.getAll);
+router.get("/team", validate(teamDateRangeQuerySchema), MemberController.getAll);
 router.get("/team/:id", MemberController.getById);
 router.post("/team", validate(createMemberSchema), MemberController.create);
 router.post(
@@ -116,6 +120,12 @@ router.patch(
 router.patch(
   "/team/:id/department",
   MemberController.updateDepartment,
+);
+router.patch(
+  "/team/:id/manager",
+  requirePermission("admin:manage"),
+  validate(updateMemberManagerSchema),
+  MemberController.updateManager,
 );
 router.delete(
   "/team/:id",
@@ -236,13 +246,8 @@ router.patch(
   validate(updateLeaveStatusSchema),
   DashboardController.updateLeaveStatus,
 );
-router.delete(
-  "/leaves/:id",
-  validate(deleteLeaveSchema),
-  DashboardController.deleteLeave,
-);
 
-router.get("/activity", DashboardController.getActivity);
+router.get("/activity", validate(activityDateRangeQuerySchema), DashboardController.getActivity);
 
 // Work Documentation Reports routes
 router.get("/documentation/reports", DocumentationController.getAll);

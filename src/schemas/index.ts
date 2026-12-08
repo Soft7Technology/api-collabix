@@ -1,4 +1,26 @@
 import { z } from "zod";
+import { validateDateRange } from "../utils/dateRange.js";
+
+const dateRangeFields = z.object({
+  startDate: z.string().optional(),
+  endDate: z.string().optional(),
+});
+
+const withDateRangeValidation = (schema: typeof dateRangeFields) => schema.superRefine((range, ctx) => {
+  const error = validateDateRange(range);
+  if (error) {
+    const path = range.startDate && !/^\d{4}-\d{2}-\d{2}$/.test(range.startDate)
+      ? "startDate"
+      : range.endDate && !/^\d{4}-\d{2}-\d{2}$/.test(range.endDate)
+        ? "endDate"
+        : "startDate";
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: error, path: [path] });
+  }
+});
+
+export const taskDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields.extend({ projectId: z.string().optional() })) });
+export const activityDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields) });
+export const teamDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields.extend({ departmentId: z.string().optional() })) });
 
 const projectStatusEnum = z.enum([
   "active",
@@ -104,6 +126,16 @@ export const inviteMemberSchema = z.object({
     role: z.string().optional(),
     departmentId: z.string().optional().nullable(),
     projectId: z.string().optional().nullable(),
+    managerId: z.string().min(1).optional().nullable(),
+  }),
+});
+
+export const updateMemberManagerSchema = z.object({
+  params: z.object({
+    id: z.string().min(1, "Member ID is required"),
+  }),
+  body: z.object({
+    managerId: z.string().min(1).nullable(),
   }),
 });
 
@@ -510,6 +542,7 @@ export const getLeavesSchema = z.object({
 export const createLeaveSchema = z.object({
   body: z.object({
     memberId: z.string().min(1, "Member ID is required"),
+    managerId: z.string().min(1, "Manager ID cannot be empty").optional().nullable(),
     type: z.string().trim().min(1, "Leave type is required").max(100),
     startDate: leaveDateSchema,
     endDate: leaveDateSchema,
@@ -530,13 +563,17 @@ export const updateLeaveStatusSchema = z.object({
     id: z.string().min(1, "Leave ID is required"),
   }),
   body: z.object({
-    status: z.enum(["APPROVED", "REJECTED"]),
-  }),
-});
-
-export const deleteLeaveSchema = z.object({
-  params: z.object({
-    id: z.string().min(1, "Leave ID is required"),
+    status: z.preprocess(
+      (value) => {
+        if (typeof value !== "string") return value;
+        const normalized = value.trim().toUpperCase();
+        if (normalized === "ACCEPT") return "APPROVED";
+        if (normalized === "REJECT") return "REJECTED";
+        return normalized;
+      },
+      z.enum(["APPROVED", "REJECTED"]),
+    ),
+    rejectionReason: z.string().trim().max(2000).optional(),
   }),
 });
 // Leave validation schemas

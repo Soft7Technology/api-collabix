@@ -3,6 +3,7 @@ import { db, pool } from "../db/index.js";
 import { hashToken } from "./authService.js";
 import { emailService } from "./emailService.js";
 import { config } from "../config/index.js";
+import { DateRange, nextDate } from "../utils/dateRange.js";
 
 export interface TeamMemberInput {
   name: string;
@@ -23,10 +24,7 @@ export class MemberService {
       organizationId?: string | null;
       isSuperAdmin?: boolean;
     },
-    dateRange?: {
-      startDate?: string;
-      endDate?: string;
-    },
+    dateRange?: DateRange,
     departmentId?: string,
   ) {
     if (!organizationId) {
@@ -34,24 +32,24 @@ export class MemberService {
     }
 
     const params: any[] = [organizationId];
-    let dateCondition = "";
-
+    const dateConditions: string[] = [];
     if (dateRange?.startDate) {
-      const start = dateRange.startDate;
-      const end = dateRange.endDate || start;
-
-      params.push(start, end);
-
-      const startIdx = params.length - 1;
-      const endIdx = params.length;
-
-      dateCondition = `(sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date >= $${startIdx}::date AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date <= $${endIdx}::date`;
-    } else {
-      dateCondition = `(sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date`;
+      params.push(dateRange.startDate);
+      dateConditions.push(`sl.captured_at >= ($${params.length}::date::timestamp AT TIME ZONE 'Asia/Kolkata')`);
     }
+    if (dateRange?.endDate) {
+      params.push(nextDate(dateRange.endDate));
+      dateConditions.push(`sl.captured_at < ($${params.length}::date::timestamp AT TIME ZONE 'Asia/Kolkata')`);
+    }
+    if (dateConditions.length === 0) {
+      dateConditions.push(`sl.captured_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')`);
+      dateConditions.push(`sl.captured_at < ((date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') + INTERVAL '1 day') AT TIME ZONE 'Asia/Kolkata')`);
+    }
+    const dateCondition = dateConditions.join(" AND ");
 
     let queryStr = `
     SELECT u.*, d.name as department_name, sys_role.name as system_role_name, sys_role.rank as system_role_rank,
+      mgr.name as manager_name,
       (SELECT status FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_status,
       (SELECT screenshot_path FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_path,
       (SELECT captured_at FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_time,
@@ -63,6 +61,7 @@ export class MemberService {
     FROM users u
     LEFT JOIN departments d ON u.department_id = d.id
     LEFT JOIN roles sys_role ON u.role_id = sys_role.id
+    LEFT JOIN users mgr ON u.manager_id = mgr.id
     WHERE u.organization_id = $1
   `;
 
@@ -124,6 +123,8 @@ export class MemberService {
         roleId: r.role_id,
         departmentId: r.department_id,
         department: r.department_name,
+        managerId: r.manager_id || null,
+        managerName: r.manager_name || null,
         status,
         todaySeconds: r.today_seconds || 0,
         todayLunchSeconds: r.today_lunch_seconds || 0,
@@ -165,6 +166,7 @@ export class MemberService {
   ) {
     let queryStr = `
       SELECT u.*, d.name as department_name, sys_role.name as system_role_name, sys_role.rank as system_role_rank,
+        mgr.name as manager_name,
         (SELECT status FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_status,
         (SELECT screenshot_path FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_path,
         (SELECT captured_at FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_time,
@@ -176,6 +178,7 @@ export class MemberService {
       FROM users u
       LEFT JOIN departments d ON u.department_id = d.id
       LEFT JOIN roles sys_role ON u.role_id = sys_role.id
+      LEFT JOIN users mgr ON u.manager_id = mgr.id
       WHERE u.id = $1
     `;
     const params: any[] = [id];
@@ -230,6 +233,8 @@ export class MemberService {
       roleId: r.role_id,
       departmentId: r.department_id,
       department: r.department_name,
+      managerId: r.manager_id || null,
+      managerName: r.manager_name || null,
       status: status,
       todaySeconds: r.today_seconds || 0,
       todayLunchSeconds: r.today_lunch_seconds || 0,
@@ -315,6 +320,45 @@ export class MemberService {
     };
   }
 
+  static async resolveValidManagerId(
+    managerId: string | null | undefined,
+    organizationId: string | null | undefined,
+    excludeUserId?: string,
+  ): Promise<string | null> {
+    if (!managerId || managerId === "none") {
+      return null;
+    }
+
+    if (excludeUserId && managerId === excludeUserId) {
+      const error = new Error("A user cannot be their own manager.") as any;
+      error.status = 400;
+      throw error;
+    }
+
+    const { rows } = await db.query(
+      `SELECT u.id
+       FROM users u
+       JOIN roles r ON u.role_id = r.id
+       WHERE u.id = $1
+         AND u.organization_id = $2
+         AND u.status = 'ACTIVE'
+         AND u.is_super_admin = false
+         AND r.name IN ('Manager', 'Admin')
+       LIMIT 1;`,
+      [managerId, organizationId || null],
+    );
+
+    if (!rows[0]) {
+      const error = new Error(
+        "Selected manager must be an active Manager or Admin in your organization.",
+      ) as any;
+      error.status = 400;
+      throw error;
+    }
+
+    return rows[0].id;
+  }
+
   /**
    * Invites a new team member. Creates a user as PENDING_INVITATION,
    * generates a secure invitation token, hashes it, and emails the onboarding link.
@@ -327,6 +371,7 @@ export class MemberService {
       role?: string;
       departmentId?: string;
       projectId?: string;
+      managerId?: string | null;
     },
     organizationId?: string | null,
   ) {
@@ -363,6 +408,11 @@ export class MemberService {
         ? member.departmentId
         : null;
 
+    const managerId = await this.resolveValidManagerId(
+      member.managerId,
+      organizationId,
+    );
+
     // Generate random avatar color and initials
     const colors = [
       "var(--terracotta)",
@@ -388,8 +438,8 @@ export class MemberService {
 
       // Create pending user
       const userRes = await client.query(
-        `INSERT INTO users (id, name, role, email, avatar_color, initials, role_id, department_id, status, organization_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING_INVITATION', $9)
+        `INSERT INTO users (id, name, role, email, avatar_color, initials, role_id, department_id, manager_id, status, organization_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING_INVITATION', $10)
          RETURNING *;`,
         [
           userId,
@@ -400,6 +450,7 @@ export class MemberService {
           initials,
           roleId,
           departmentId,
+          managerId,
           organizationId || null,
         ],
       );
@@ -455,6 +506,7 @@ export class MemberService {
         initials: user.initials,
         roleId: user.role_id,
         departmentId: user.department_id,
+        managerId: user.manager_id || null,
         status: user.status,
       };
     } catch (error) {
@@ -618,6 +670,36 @@ export class MemberService {
       params.push(organizationId);
     }
     queryStr += " RETURNING *;";
+
+    const { rows } = await db.query(queryStr, params);
+    if (!rows[0]) return null;
+    return this.getById(id, organizationId, userCtx as any);
+  }
+
+  static async updateManager(
+    id: string,
+    managerId: string | null,
+    organizationId?: string | null,
+    userCtx?: { id: string; is_super_admin?: boolean; role_rank?: number },
+  ) {
+    if (!organizationId && !userCtx?.is_super_admin) {
+      return null;
+    }
+
+    const resolvedManagerId = await this.resolveValidManagerId(
+      managerId,
+      organizationId,
+      id,
+    );
+
+    let queryStr =
+      "UPDATE users SET manager_id = $1, updated_at = NOW() WHERE id = $2";
+    const params: any[] = [resolvedManagerId, id];
+    if (organizationId && !userCtx?.is_super_admin) {
+      queryStr += " AND organization_id = $3";
+      params.push(organizationId);
+    }
+    queryStr += " RETURNING id;";
 
     const { rows } = await db.query(queryStr, params);
     if (!rows[0]) return null;
