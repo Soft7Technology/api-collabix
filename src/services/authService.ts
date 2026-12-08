@@ -115,7 +115,7 @@ export class AuthService {
     const tokenHash = hashToken(cleanToken);
 
     const { rows } = await db.query(
-      `SELECT ui.expires_at, ui.is_used, u.email, u.name
+      `SELECT ui.expires_at, ui.is_used, u.email, u.name, u.status
        FROM user_invitations ui
        JOIN users u ON ui.user_id = u.id
        WHERE ui.token_hash = $1;`,
@@ -126,6 +126,10 @@ export class AuthService {
 
     if (!invite) {
       throw new Error("Invalid invitation token.");
+    }
+
+    if (invite.status === "INACTIVE" || invite.status === "SUSPENDED") {
+      throw new Error("This invitation is no longer valid. Contact your organization administrator.");
     }
 
     if (invite.is_used) {
@@ -183,14 +187,25 @@ export class AuthService {
         throw new Error("Invitation token has expired.");
       }
 
+      const accountResult = await client.query(
+        "SELECT status FROM users WHERE id = $1 FOR UPDATE",
+        [invite.user_id],
+      );
+      if (!accountResult.rows[0] || accountResult.rows[0].status !== "PENDING_INVITATION") {
+        throw new Error("This invitation cannot activate this account. Contact your organization administrator.");
+      }
+
       const hashedPassword = await hashPassword(password);
 
-      await client.query(
+      const activated = await client.query(
         `UPDATE users
          SET password_hash = $1, status = 'ACTIVE', updated_at = NOW()
-         WHERE id = $2;`,
+         WHERE id = $2 AND status = 'PENDING_INVITATION';`,
         [hashedPassword, invite.user_id],
       );
+      if (activated.rowCount !== 1) {
+        throw new Error("This invitation cannot activate this account. Contact your organization administrator.");
+      }
 
       const userDetails = await client.query(
         `SELECT u.id, u.name, u.email, u.role_id, u.is_super_admin, u.organization_id, u.department_id,

@@ -62,7 +62,7 @@ export class MemberService {
     LEFT JOIN departments d ON u.department_id = d.id
     LEFT JOIN roles sys_role ON u.role_id = sys_role.id
     LEFT JOIN users mgr ON u.manager_id = mgr.id
-    WHERE u.organization_id = $1
+    WHERE u.organization_id = $1 AND u.status = 'ACTIVE'
   `;
 
     const isAdminOrManager =
@@ -91,6 +91,8 @@ export class MemberService {
       )
     )`;
     }
+
+    queryStr += " AND u.status = 'ACTIVE'";
 
     // Optional department filter
     if (departmentId) {
@@ -121,6 +123,8 @@ export class MemberService {
         avatarColor: r.avatar_color,
         initials: r.initials,
         roleId: r.role_id,
+        roleRank: r.system_role_rank ?? 4,
+        isSuperAdmin: !!r.is_super_admin,
         departmentId: r.department_id,
         department: r.department_name,
         managerId: r.manager_id || null,
@@ -184,8 +188,14 @@ export class MemberService {
     const params: any[] = [id];
 
     if (organizationId && !userCtx?.isSuperAdmin) {
-      queryStr += ` AND (u.organization_id = $2 OR u.organization_id IS NULL)`;
+      queryStr += ` AND u.organization_id = $2`;
       params.push(organizationId);
+    } else if (!userCtx?.isSuperAdmin) {
+      return null;
+    }
+
+    if (!userCtx?.isSuperAdmin && userCtx?.roleName?.toLowerCase() !== "admin") {
+      queryStr += " AND u.status = 'ACTIVE'";
     }
 
     const isTargetAdminOrManager =
@@ -231,6 +241,8 @@ export class MemberService {
       avatarColor: r.avatar_color,
       initials: r.initials,
       roleId: r.role_id,
+      roleRank: r.system_role_rank ?? 4,
+      isSuperAdmin: !!r.is_super_admin,
       departmentId: r.department_id,
       department: r.department_name,
       managerId: r.manager_id || null,
@@ -536,8 +548,8 @@ export class MemberService {
 
     // 2. Fetch target user's current role rank
     const targetUserRes = await db.query(
-      `SELECT u.id, u.name, r.rank as role_rank FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = $1;`,
-      [id],
+      `SELECT u.id, u.name, r.rank as role_rank FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = $1 AND u.organization_id = $2 AND u.status = 'ACTIVE';`,
+      [id, organizationId],
     );
     const targetUser = targetUserRes.rows[0];
     if (!targetUser) return null;
@@ -579,8 +591,8 @@ export class MemberService {
     const roleName = matchedRole.name;
 
     const { rows } = await db.query(
-      "UPDATE users SET role = $1, role_id = $2, updated_at = NOW() WHERE id = $3 RETURNING *;",
-      [roleName, roleId, id],
+      "UPDATE users SET role = $1, role_id = $2, updated_at = NOW() WHERE id = $3 AND organization_id = $4 AND status = 'ACTIVE' RETURNING *;",
+      [roleName, roleId, id, organizationId],
     );
     if (!rows[0]) return null;
     const r = rows[0];
@@ -613,8 +625,8 @@ export class MemberService {
 
     // 2. Fetch target user's current role rank
     const targetUserRes = await db.query(
-      `SELECT u.id, u.name, r.rank as role_rank FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = $1;`,
-      [id],
+      `SELECT u.id, u.name, r.rank as role_rank FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = $1 AND u.organization_id = $2 AND u.status = 'ACTIVE';`,
+      [id, organizationId],
     );
     const targetUser = targetUserRes.rows[0];
     if (!targetUser) return null;
@@ -632,10 +644,10 @@ export class MemberService {
     }
 
     let queryStr =
-      "UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2";
+      "UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2 AND status = 'ACTIVE'";
     const params: any[] = [designation.trim(), id];
     if (organizationId && !userCtx?.is_super_admin) {
-      queryStr += " AND (organization_id = $3 OR organization_id IS NULL)";
+      queryStr += " AND organization_id = $3";
       params.push(organizationId);
     }
     queryStr += " RETURNING *;";
@@ -663,10 +675,10 @@ export class MemberService {
     userCtx?: { id: string; is_super_admin?: boolean; role_rank?: number },
   ) {
     let queryStr =
-      "UPDATE users SET department_id = $1, updated_at = NOW() WHERE id = $2";
+      "UPDATE users SET department_id = $1, updated_at = NOW() WHERE id = $2 AND status = 'ACTIVE'";
     const params: any[] = [departmentId, id];
     if (organizationId && !userCtx?.is_super_admin) {
-      queryStr += " AND (organization_id = $3 OR organization_id IS NULL)";
+      queryStr += " AND organization_id = $3";
       params.push(organizationId);
     }
     queryStr += " RETURNING *;";
@@ -706,22 +718,95 @@ export class MemberService {
     return this.getById(id, organizationId, userCtx as any);
   }
 
-  static async delete(id: string, organizationId?: string | null) {
-    if (!organizationId) return null;
-    const { rows } = await db.query(
-      "DELETE FROM users WHERE id = $1 AND organization_id = $2 RETURNING *;",
-      [id, organizationId],
-    );
-    if (!rows[0]) return null;
-    const r = rows[0];
-    return {
-      id: r.id,
-      name: r.name,
-      role: r.role,
-      email: r.email,
-      avatarColor: r.avatar_color,
-      initials: r.initials,
-    };
+  static async delete(id: string, organizationId: string | null, actorId: string) {
+    if (!organizationId) {
+      const error: any = new Error("Organization context is required.");
+      error.status = 403;
+      throw error;
+    }
+    if (actorId === id) {
+      const error: any = new Error("You cannot remove your own account.");
+      error.status = 403;
+      throw error;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const requester = await client.query(
+        `SELECT u.role_id, u.is_super_admin, u.status, r.name AS role_name, r.rank AS role_rank
+         FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1 AND u.organization_id = $2 FOR UPDATE OF u`,
+        [actorId, organizationId],
+      );
+      const requesterRow = requester.rows[0];
+      const requesterRoleName = requesterRow?.role_name?.toLowerCase();
+      const isOwnerOrManager =
+        requesterRow &&
+        !requesterRow.is_super_admin &&
+        requesterRow.status === "ACTIVE" &&
+        (requesterRoleName === "admin" || requesterRoleName === "manager");
+
+      if (!isOwnerOrManager) {
+        const error: any = new Error("Only an organization Owner (Admin) or Manager can remove employees.");
+        error.status = 403;
+        throw error;
+      }
+
+      const targetResult = await client.query(
+        `SELECT u.id, u.name, u.email, u.status, u.is_super_admin, r.name AS role_name, r.rank AS role_rank
+         FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1 AND u.organization_id = $2 FOR UPDATE OF u`,
+        [id, organizationId],
+      );
+      const target = targetResult.rows[0];
+      if (!target) {
+        const error: any = new Error("Employee not found in this organization.");
+        error.status = 404;
+        throw error;
+      }
+      if (target.is_super_admin || target.role_name === "Admin") {
+        const error: any = new Error("Organization Admin and platform Super Admin accounts cannot be removed here.");
+        error.status = 403;
+        throw error;
+      }
+      if (requesterRoleName === "manager" && (target.role_rank ?? 4) <= (requesterRow.role_rank ?? 2)) {
+        const error: any = new Error("Managers can only remove team members below them in the hierarchy.");
+        error.status = 403;
+        throw error;
+      }
+      if (target.status === "INACTIVE") {
+        await client.query("COMMIT");
+        return { id: target.id, name: target.name, status: "INACTIVE", alreadyRemoved: true };
+      }
+
+      const removed = await client.query(
+        `UPDATE users SET status = 'INACTIVE', removed_at = NOW(), removed_by = $1, updated_at = NOW()
+         WHERE id = $2 AND organization_id = $3 AND status <> 'INACTIVE'
+         RETURNING id, name, email, status, removed_at, removed_by`,
+        [actorId, id, organizationId],
+      );
+      if (!removed.rows[0]) {
+        const error: any = new Error("Employee is not active or was already removed.");
+        error.status = 409;
+        throw error;
+      }
+      await client.query(
+        "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+        [id],
+      );
+      const activityId = `act-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      await client.query(
+        "INSERT INTO activity_items (id, actor_id, action, target, timestamp) VALUES ($1, $2, $3, $4, $5)",
+        [activityId, actorId, "removed employee", `${target.name} (${target.id})`, new Date().toISOString()],
+      );
+      await client.query("COMMIT");
+      return { ...removed.rows[0], alreadyRemoved: false };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   static async getRoles() {
