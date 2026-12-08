@@ -222,20 +222,8 @@ export class MemberController {
       const member = await MemberService.delete(
         id,
         req.user?.organization_id || null,
+        req.user?.id || "",
       );
-      if (!member) {
-        res
-          .status(404)
-          .json({ error: { message: "Member not found", status: 404 } });
-        return;
-      }
-      if (req.user) {
-        await DashboardService.logActivity(
-          req.user.id,
-          "removed member",
-          member.name,
-        );
-      }
       res.json(member);
     } catch (error) {
       next(error);
