@@ -733,7 +733,7 @@ export class MemberService {
     try {
       await client.query("BEGIN");
       const requester = await client.query(
-        `SELECT u.role_id, u.is_super_admin, u.status, r.name AS role_name, r.rank AS role_rank
+        `SELECT u.role_id, u.is_super_admin, u.status, u.department_id, r.name AS role_name, r.rank AS role_rank
          FROM users u JOIN roles r ON r.id = u.role_id
          WHERE u.id = $1 AND u.organization_id = $2 FOR UPDATE OF u`,
         [actorId, organizationId],
@@ -753,7 +753,7 @@ export class MemberService {
       }
 
       const targetResult = await client.query(
-        `SELECT u.id, u.name, u.email, u.status, u.is_super_admin, r.name AS role_name, r.rank AS role_rank
+        `SELECT u.id, u.name, u.email, u.status, u.is_super_admin, u.department_id, u.removed_at, r.name AS role_name, r.rank AS role_rank
          FROM users u JOIN roles r ON r.id = u.role_id
          WHERE u.id = $1 AND u.organization_id = $2 FOR UPDATE OF u`,
         [id, organizationId],
@@ -764,27 +764,66 @@ export class MemberService {
         error.status = 404;
         throw error;
       }
-      if (target.is_super_admin || target.role_name === "Admin") {
-        const error: any = new Error("Organization Admin and platform Super Admin accounts cannot be removed here.");
+      if (
+        target.is_super_admin ||
+        target.role_name?.toLowerCase() === "admin"
+      ) {
+        const error: any = new Error(
+          "Organization Admin and platform Super Admin accounts cannot be removed here.",
+        );
         error.status = 403;
         throw error;
       }
-      if (requesterRoleName === "manager" && (target.role_rank ?? 4) <= (requesterRow.role_rank ?? 2)) {
-        const error: any = new Error("Managers can only remove team members below them in the hierarchy.");
-        error.status = 403;
-        throw error;
+      if (requesterRoleName === "manager") {
+        if (
+          !requesterRow.department_id ||
+          !target.department_id ||
+          requesterRow.department_id !== target.department_id
+        ) {
+          const error: any = new Error(
+            "Managers can only remove employees in their own department.",
+          );
+          error.status = 403;
+          throw error;
+        }
+        if ((target.role_rank ?? 4) <= (requesterRow.role_rank ?? 2)) {
+          const error: any = new Error(
+            "Managers can only remove team members below them in the hierarchy.",
+          );
+          error.status = 403;
+          throw error;
+        }
       }
       if (target.status === "INACTIVE") {
-        await client.query("COMMIT");
-        return { id: target.id, name: target.name, status: "INACTIVE", alreadyRemoved: true };
+        if (target.removed_at) {
+          await client.query(
+            "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+            [id],
+          );
+          await client.query("COMMIT");
+          return {
+            id: target.id,
+            name: target.name,
+            status: "INACTIVE",
+            alreadyRemoved: true,
+          };
+        }
       }
 
-      const removed = await client.query(
-        `UPDATE users SET status = 'INACTIVE', removed_at = NOW(), removed_by = $1, updated_at = NOW()
-         WHERE id = $2 AND organization_id = $3 AND status <> 'INACTIVE'
-         RETURNING id, name, email, status, removed_at, removed_by`,
-        [actorId, id, organizationId],
-      );
+      const removed =
+        target.status === "INACTIVE"
+          ? await client.query(
+              `UPDATE users SET removed_at = NOW(), removed_by = $1, updated_at = NOW()
+               WHERE id = $2 AND organization_id = $3 AND status = 'INACTIVE' AND removed_at IS NULL
+               RETURNING id, name, email, status, removed_at, removed_by`,
+              [actorId, id, organizationId],
+            )
+          : await client.query(
+              `UPDATE users SET status = 'INACTIVE', removed_at = NOW(), removed_by = $1, updated_at = NOW()
+               WHERE id = $2 AND organization_id = $3 AND status <> 'INACTIVE'
+               RETURNING id, name, email, status, removed_at, removed_by`,
+              [actorId, id, organizationId],
+            );
       if (!removed.rows[0]) {
         const error: any = new Error("Employee is not active or was already removed.");
         error.status = 409;
@@ -794,7 +833,7 @@ export class MemberService {
         "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
         [id],
       );
-      const activityId = `act-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const activityId = `act-${Date.now()}-${crypto.randomUUID()}`;
       await client.query(
         "INSERT INTO activity_items (id, actor_id, action, target, timestamp) VALUES ($1, $2, $3, $4, $5)",
         [activityId, actorId, "removed employee", `${target.name} (${target.id})`, new Date().toISOString()],
