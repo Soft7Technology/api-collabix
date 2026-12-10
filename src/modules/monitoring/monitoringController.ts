@@ -204,29 +204,42 @@ export class MonitoringController {
     }
   }
 
+  private static async ensureSessionStartedLog(userId: string) {
+    const latestTodayLog = await db.query(
+      `SELECT id, status, screenshot_path FROM screen_logs
+       WHERE user_id = $1 AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+       ORDER BY captured_at DESC
+       LIMIT 1;`,
+      [userId]
+    );
+
+    const latest = latestTodayLog.rows[0];
+    if (!latest || latest.status === "stopped" || latest.status === "lunch" || latest.screenshot_path === "SESSION_STOPPED" || latest.screenshot_path === "LUNCH_STOP") {
+      await db.query(
+        `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds)
+         VALUES ($1, 'SESSION_STARTED', 'active', 0);`,
+        [userId]
+      );
+    }
+  }
+
+  private static async getOrgScreenshotInterval(organizationId?: string | null): Promise<number> {
+    if (!organizationId) return 300;
+    const { rows } = await db.query(
+      "SELECT screenshot_interval FROM organizations WHERE id = $1;",
+      [organizationId]
+    );
+    return Number(rows[0]?.screenshot_interval) || 300;
+  }
+
   static async startMonitoring(req: Request, res: Response, next: NextFunction) {
     try {
       if (!req.user) {
         res.status(401).json({ error: { message: "Unauthorized", status: 401 } });
         return;
       }
-      const userId = req.user.id;
 
-      // Anchor clock-in time for today if no logs exist yet
-      const todayLogs = await db.query(
-        `SELECT id FROM screen_logs 
-         WHERE user_id = $1 AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date 
-         LIMIT 1;`,
-        [userId]
-      );
-
-      if (todayLogs.rows.length === 0) {
-        await db.query(
-          `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds)
-           VALUES ($1, 'SESSION_STARTED', 'active', 0);`,
-          [userId]
-        );
-      }
+      await MonitoringController.ensureSessionStartedLog(req.user.id);
 
       res.status(200).json({ success: true, message: "Monitoring session started." });
     } catch (error) {
@@ -241,25 +254,41 @@ export class MonitoringController {
         return;
       }
 
-      const prevLogRes = await db.query(
-        `SELECT captured_at, status FROM screen_logs WHERE user_id = $1 ORDER BY captured_at DESC LIMIT 1;`,
-        [req.user.id]
-      );
-      let durationSeconds = 0;
-      if (prevLogRes.rows.length > 0) {
-        const prev = prevLogRes.rows[0];
-        if (prev.status === "active" || prev.status === "inactive") {
-          const elapsed = Date.now() - new Date(prev.captured_at).getTime();
-          if (elapsed > 0 && elapsed <= 10 * 60 * 1000) {
-            durationSeconds = Math.min(300, Math.floor(elapsed / 1000));
+      const activeRaw = req.body?.active_seconds;
+      const idleRaw = req.body?.idle_seconds;
+      const hasActivityCounters =
+        activeRaw !== undefined &&
+        idleRaw !== undefined &&
+        Number.isFinite(Number(activeRaw)) &&
+        Number.isFinite(Number(idleRaw));
+      const activeSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(activeRaw))) : 0;
+      const idleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
+
+      let durationSeconds = activeSeconds + idleSeconds;
+      if (!hasActivityCounters) {
+        const screenshotInterval = await MonitoringController.getOrgScreenshotInterval(req.user.organization_id);
+        const maxGapMs = Math.max(10 * 60 * 1000, (screenshotInterval + 180) * 1000);
+        const maxDurationSec = Math.max(300, screenshotInterval + 60);
+
+        const prevLogRes = await db.query(
+          `SELECT captured_at, status FROM screen_logs WHERE user_id = $1 ORDER BY captured_at DESC LIMIT 1;`,
+          [req.user.id]
+        );
+        if (prevLogRes.rows.length > 0) {
+          const prev = prevLogRes.rows[0];
+          if (prev.status === "active" || prev.status === "inactive") {
+            const elapsed = Date.now() - new Date(prev.captured_at).getTime();
+            if (elapsed > 0 && elapsed <= maxGapMs) {
+              durationSeconds = Math.min(maxDurationSec, Math.floor(elapsed / 1000));
+            }
           }
         }
       }
 
       await db.query(
-        `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds)
-         VALUES ($1, 'SESSION_STOPPED', 'stopped', $2);`,
-        [req.user.id, durationSeconds]
+        `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds, active_seconds, idle_seconds)
+         VALUES ($1, 'SESSION_STOPPED', 'stopped', $2, $3, $4);`,
+        [req.user.id, durationSeconds, activeSeconds, idleSeconds]
       );
 
       res.status(200).json({ message: "Monitoring stopped successfully." });
@@ -281,6 +310,8 @@ export class MonitoringController {
         "INSERT INTO monitoring_sessions (id, user_id, device_uuid) VALUES ($1, $2, $3);",
         [session_id, req.user.id, device_uuid || "unknown"]
       );
+
+      await MonitoringController.ensureSessionStartedLog(req.user.id);
 
       // Fetch organization-level settings for screen monitoring rules (Phase 21 Admin Controls)
       let screenshotInterval = 300; // default: 5 minutes (in seconds)

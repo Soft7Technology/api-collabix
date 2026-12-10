@@ -14,6 +14,118 @@ export interface TeamMemberInput {
 }
 
 export class MemberService {
+  private static mapMemberWithMonitoring(r: any, includeOngoing: boolean) {
+    const screenshotInterval = Number(r.org_screenshot_interval) || 300;
+    const staleWindowMs = Math.max(7 * 60 * 1000, (screenshotInterval + 180) * 1000);
+    const nowMs = Date.now();
+
+    const latestLogMs = r.latest_log_time ? new Date(r.latest_log_time).getTime() : 0;
+    const activePingMs = r.active_session_last_ping ? new Date(r.active_session_last_ping).getTime() : 0;
+
+    const isLunch =
+      r.latest_log_status === "lunch" && r.latest_log_path === "LUNCH_START";
+    const isStopped =
+      r.latest_log_status === "stopped" || r.latest_log_path === "SESSION_STOPPED";
+    const isWorkingLog =
+      r.latest_log_status === "active" || r.latest_log_status === "inactive";
+
+    const hasRecentSession =
+      !isLunch &&
+      !isStopped &&
+      ((latestLogMs > 0 && nowMs - latestLogMs < staleWindowMs && isWorkingLog) ||
+        (activePingMs > 0 && nowMs - activePingMs < staleWindowMs));
+
+    const status = hasRecentSession ? "Active" : isLunch ? "Break" : "Offline";
+
+    const todayIst = new Date(nowMs).toLocaleDateString("en-CA", {
+      timeZone: "Asia/Kolkata",
+    });
+    const latestLogIst = r.latest_log_time
+      ? new Date(r.latest_log_time).toLocaleDateString("en-CA", {
+          timeZone: "Asia/Kolkata",
+        })
+      : "";
+    const activePingIst = r.active_session_last_ping
+      ? new Date(r.active_session_last_ping).toLocaleDateString("en-CA", {
+          timeZone: "Asia/Kolkata",
+        })
+      : "";
+
+    let ongoingSeconds = 0;
+    let ongoingIdleSeconds = 0;
+    let ongoingLunchSeconds = 0;
+
+    if (includeOngoing && status === "Active") {
+      // Measure elapsed time in the current unflushed capture interval so
+      // teammate timers update continuously between screenshot uploads.
+      const anchorMs =
+        latestLogMs > 0 && latestLogIst === todayIst && isWorkingLog
+          ? latestLogMs
+          : activePingMs > 0 && activePingIst === todayIst
+            ? activePingMs
+            : 0;
+
+      if (anchorMs > 0) {
+        const rawOngoing = Math.max(0, Math.floor((nowMs - anchorMs) / 1000));
+        ongoingSeconds = Math.min(rawOngoing, Math.floor(staleWindowMs / 1000));
+        if (r.latest_log_status === "inactive") {
+          ongoingIdleSeconds = ongoingSeconds;
+        }
+      }
+    } else if (
+      includeOngoing &&
+      status === "Break" &&
+      latestLogMs > 0 &&
+      latestLogIst === todayIst
+    ) {
+      const rawLunch = Math.max(0, Math.floor((nowMs - latestLogMs) / 1000));
+      ongoingLunchSeconds = Math.min(rawLunch, 4 * 3600);
+    }
+
+    return {
+      id: r.id,
+      name: r.name,
+      role: r.system_role_name || r.role || "Teammates",
+      designation: r.role,
+      position: r.role,
+      email: r.email,
+      avatarColor: r.avatar_color,
+      initials: r.initials,
+      roleId: r.role_id,
+      roleRank: r.system_role_rank ?? 4,
+      isSuperAdmin: !!r.is_super_admin,
+      departmentId: r.department_id,
+      department: r.department_name,
+      managerId: r.manager_id || null,
+      managerName: r.manager_name || null,
+      status,
+      latestLogStatus: r.latest_log_status || null,
+      serverNow: new Date(nowMs).toISOString(),
+      todaySeconds: (r.today_seconds || 0) + ongoingSeconds,
+      todayLunchSeconds: (r.today_lunch_seconds || 0) + ongoingLunchSeconds,
+      todayIdleSeconds: (r.today_idle_seconds || 0) + ongoingIdleSeconds,
+      clockInTime: r.first_clock_in
+        ? new Date(r.first_clock_in).toLocaleTimeString("en-US", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+            timeZone: "Asia/Kolkata",
+          })
+        : null,
+      clockOutTime: r.last_clock_out
+        ? new Date(r.last_clock_out).toLocaleTimeString("en-US", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+            timeZone: "Asia/Kolkata",
+          })
+        : null,
+      firstClockIn: r.first_clock_in || null,
+      lastClockOut: r.last_clock_out || null,
+      canCreateTasks: !!r.can_create_tasks,
+    };
+  }
+
   static async getAll(
     organizationId: string | null,
     userCtx?: {
@@ -47,18 +159,31 @@ export class MemberService {
     }
     const dateCondition = dateConditions.join(" AND ");
 
+    const todayIst = new Date().toLocaleDateString("en-CA", {
+      timeZone: "Asia/Kolkata",
+    });
+    const includeOngoing =
+      (!dateRange?.startDate || dateRange.startDate <= todayIst) &&
+      (!dateRange?.endDate || dateRange.endDate >= todayIst);
+
     let queryStr = `
     SELECT u.*, d.name as department_name, sys_role.name as system_role_name, sys_role.rank as system_role_rank,
       mgr.name as manager_name,
+      o.screenshot_interval as org_screenshot_interval,
       (SELECT status FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_status,
       (SELECT screenshot_path FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_path,
       (SELECT captured_at FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_time,
+      (SELECT GREATEST(ms.started_at, COALESCE((SELECT MAX(mh.captured_at) FROM monitoring_heartbeats mh WHERE mh.session_id = ms.id), ms.started_at))
+       FROM monitoring_sessions ms
+       WHERE ms.user_id = u.id AND ms.stopped_at IS NULL
+       ORDER BY ms.started_at DESC LIMIT 1) as active_session_last_ping,
       (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.status = 'active' OR sl.status = 'inactive' OR (sl.status = 'stopped' AND sl.duration_seconds > 0)) AND ${dateCondition}) as today_seconds,
       (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND sl.status = 'lunch' AND ${dateCondition}) as today_lunch_seconds,
-      (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND sl.status = 'inactive' AND ${dateCondition}) as today_idle_seconds,
+      (SELECT COALESCE(SUM(CASE WHEN COALESCE(sl.idle_seconds, 0) > 0 THEN sl.idle_seconds WHEN sl.status = 'inactive' THEN sl.duration_seconds ELSE 0 END), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND ${dateCondition}) as today_idle_seconds,
       (SELECT MIN(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND ${dateCondition}) as first_clock_in,
       (SELECT MAX(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND ${dateCondition}) as last_clock_out
     FROM users u
+    LEFT JOIN organizations o ON u.organization_id = o.id
     LEFT JOIN departments d ON u.department_id = d.id
     LEFT JOIN roles sys_role ON u.role_id = sys_role.id
     LEFT JOIN users mgr ON u.manager_id = mgr.id
@@ -102,58 +227,7 @@ export class MemberService {
 
     const { rows } = await db.query(queryStr, params);
 
-    return rows.map((r) => {
-      const isRecent =
-        r.latest_log_time &&
-        Date.now() - new Date(r.latest_log_time).getTime() < 7 * 60 * 1000;
-
-      const isOnline = isRecent && r.latest_log_status === "active";
-      const isLunch =
-        r.latest_log_status === "lunch" && r.latest_log_path === "LUNCH_START";
-
-      const status = isOnline ? "Active" : isLunch ? "Break" : "Offline";
-
-      return {
-        id: r.id,
-        name: r.name,
-        role: r.system_role_name || r.role || "Teammates",
-        designation: r.role,
-        position: r.role,
-        email: r.email,
-        avatarColor: r.avatar_color,
-        initials: r.initials,
-        roleId: r.role_id,
-        roleRank: r.system_role_rank ?? 4,
-        isSuperAdmin: !!r.is_super_admin,
-        departmentId: r.department_id,
-        department: r.department_name,
-        managerId: r.manager_id || null,
-        managerName: r.manager_name || null,
-        status,
-        todaySeconds: r.today_seconds || 0,
-        todayLunchSeconds: r.today_lunch_seconds || 0,
-        todayIdleSeconds: r.today_idle_seconds || 0,
-        clockInTime: r.first_clock_in
-          ? new Date(r.first_clock_in).toLocaleTimeString("en-US", {
-              hour: "2-digit",
-              minute: "2-digit",
-              hour12: true,
-              timeZone: "Asia/Kolkata",
-            })
-          : null,
-        clockOutTime: r.last_clock_out
-          ? new Date(r.last_clock_out).toLocaleTimeString("en-US", {
-              hour: "2-digit",
-              minute: "2-digit",
-              hour12: true,
-              timeZone: "Asia/Kolkata",
-            })
-          : null,
-        firstClockIn: r.first_clock_in || null,
-        lastClockOut: r.last_clock_out || null,
-        canCreateTasks: !!r.can_create_tasks,
-      };
-    });
+    return rows.map((r) => this.mapMemberWithMonitoring(r, includeOngoing));
   }
 
   static async getById(
@@ -171,15 +245,21 @@ export class MemberService {
     let queryStr = `
       SELECT u.*, d.name as department_name, sys_role.name as system_role_name, sys_role.rank as system_role_rank,
         mgr.name as manager_name,
+        o.screenshot_interval as org_screenshot_interval,
         (SELECT status FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_status,
         (SELECT screenshot_path FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_path,
         (SELECT captured_at FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_time,
+        (SELECT GREATEST(ms.started_at, COALESCE((SELECT MAX(mh.captured_at) FROM monitoring_heartbeats mh WHERE mh.session_id = ms.id), ms.started_at))
+         FROM monitoring_sessions ms
+         WHERE ms.user_id = u.id AND ms.stopped_at IS NULL
+         ORDER BY ms.started_at DESC LIMIT 1) as active_session_last_ping,
         (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.status = 'active' OR sl.status = 'inactive' OR (sl.status = 'stopped' AND sl.duration_seconds > 0)) AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as today_seconds,
         (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND sl.status = 'lunch' AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as today_lunch_seconds,
         (SELECT COALESCE(SUM(CASE WHEN COALESCE(sl.idle_seconds, 0) > 0 THEN sl.idle_seconds WHEN sl.status = 'inactive' THEN sl.duration_seconds ELSE 0 END), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as today_idle_seconds,
         (SELECT MIN(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as first_clock_in,
         (SELECT MAX(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as last_clock_out
       FROM users u
+      LEFT JOIN organizations o ON u.organization_id = o.id
       LEFT JOIN departments d ON u.department_id = d.id
       LEFT JOIN roles sys_role ON u.role_id = sys_role.id
       LEFT JOIN users mgr ON u.manager_id = mgr.id
@@ -223,54 +303,7 @@ export class MemberService {
 
     const { rows } = await db.query(queryStr, params);
     if (!rows[0]) return null;
-    const r = rows[0];
-    const isRecent =
-      r.latest_log_time &&
-      Date.now() - new Date(r.latest_log_time).getTime() < 7 * 60 * 1000;
-    const isOnline = isRecent && r.latest_log_status === "active";
-    const isLunch =
-      r.latest_log_status === "lunch" && r.latest_log_path === "LUNCH_START";
-    const status = isOnline ? "Active" : isLunch ? "Break" : "Offline";
-    return {
-      id: r.id,
-      name: r.name,
-      role: r.system_role_name || r.role || "Teammates",
-      designation: r.role,
-      position: r.role,
-      email: r.email,
-      avatarColor: r.avatar_color,
-      initials: r.initials,
-      roleId: r.role_id,
-      roleRank: r.system_role_rank ?? 4,
-      isSuperAdmin: !!r.is_super_admin,
-      departmentId: r.department_id,
-      department: r.department_name,
-      managerId: r.manager_id || null,
-      managerName: r.manager_name || null,
-      status: status,
-      todaySeconds: r.today_seconds || 0,
-      todayLunchSeconds: r.today_lunch_seconds || 0,
-      todayIdleSeconds: r.today_idle_seconds || 0,
-      clockInTime: r.first_clock_in
-        ? new Date(r.first_clock_in).toLocaleTimeString("en-US", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: "Asia/Kolkata",
-          })
-        : null,
-      clockOutTime: r.last_clock_out
-        ? new Date(r.last_clock_out).toLocaleTimeString("en-US", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: "Asia/Kolkata",
-          })
-        : null,
-      firstClockIn: r.first_clock_in || null,
-      lastClockOut: r.last_clock_out || null,
-      canCreateTasks: !!r.can_create_tasks,
-    };
+    return this.mapMemberWithMonitoring(rows[0], true);
   }
 
   static async updateTaskRights(
