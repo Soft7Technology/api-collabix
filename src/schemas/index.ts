@@ -73,7 +73,12 @@ export const createTaskSchema = z.object({
     priority: priorityEnum.default("medium"),
     assigneeId: z.string().min(1, "Assignee ID is required"),
     projectId: z.string().min(1, "Project ID is required"),
-    dueDate: z.string().optional().default(""),
+    dueDate: z
+  .string()
+  .min(1, "Due date is required")
+  .refine((value) => !Number.isNaN(Date.parse(value)), {
+    message: "Invalid due date",
+  }),
     startDate: z.string().optional().default(""),
     isStartDateAuto: z.boolean().optional(),
     attachments: z.array(z.any()).optional(),

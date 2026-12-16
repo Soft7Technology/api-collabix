@@ -12,7 +12,7 @@
     "seed-admin": "tsx --env-file=.env src/db/scripts/seed-super-admin.ts",
     "db:migrate": "tsx --env-file=.env src/db/scripts/run-migrations.ts",
     "lint": "eslint src",
-    "test": "tsx --test src/utils/dateRange.test.ts"
+    "test": "tsx --test src/utils/dateRange.test.ts src/services/memberService.test.ts"
 
   },
   "dependencies": {
