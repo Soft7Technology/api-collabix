@@ -1,6 +1,6 @@
-export type Priority = "low" | "medium" | "high" | "urgent";
+export type Priority = "low" | "medium" | "high" | "urgent" | "critical";
 export type TaskStatus =
-  "backlog" | "todo" | "in_progress" | "testing" | "done";
+  "backlog" | "todo" | "in_progress" | "testing" | "pending" | "audited" | "done";
 export type ProjectStatus = "active" | "on_hold" | "completed" | "archived";
 
 export interface TeamMember {
