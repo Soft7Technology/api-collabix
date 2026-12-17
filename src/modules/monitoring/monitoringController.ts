@@ -288,8 +288,8 @@ export class MonitoringController {
         idleRaw !== undefined &&
         Number.isFinite(Number(activeRaw)) &&
         Number.isFinite(Number(idleRaw));
-      const activeSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(activeRaw))) : 0;
-      const idleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
+      let activeSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(activeRaw))) : 0;
+      let idleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
 
       let durationSeconds = activeSeconds + idleSeconds;
       if (!hasActivityCounters) {
@@ -305,6 +305,11 @@ export class MonitoringController {
             const elapsed = Date.now() - new Date(prev.captured_at).getTime();
             if (elapsed > 0 && elapsed <= maxGapMs) {
               durationSeconds = Math.min(maxDurationSec, Math.floor(elapsed / 1000));
+              if (prev.status === "inactive") {
+                idleSeconds = durationSeconds;
+              } else {
+                activeSeconds = durationSeconds;
+              }
             }
           }
         }
