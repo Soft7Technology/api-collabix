@@ -91,18 +91,26 @@ export class MonitoringController {
 
       // Prefer exact system-wide active/idle samples from Electron. Fall back to
       // the legacy capture interval calculation for older desktop clients.
-      const prevLogRes = await db.query(
-        `SELECT captured_at, status FROM screen_logs WHERE user_id = $1 ORDER BY captured_at DESC LIMIT 1;`,
-        [userId]
-      );
       let durationSeconds = activeSeconds + idleSeconds;
       if (!hasActivityCounters) {
         durationSeconds = 0;
+        const { maxGapMs, maxDurationSec } = await MonitoringController.getGapLimits(req.user.organization_id);
+        const prevLogRes = await db.query(
+          `SELECT captured_at, status FROM screen_logs
+           WHERE user_id = $1
+             AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = ($2::timestamptz AT TIME ZONE 'Asia/Kolkata')::date
+           ORDER BY captured_at DESC
+           LIMIT 1;`,
+          [userId, capturedAtParam.toISOString()]
+        );
         if (prevLogRes.rows.length > 0) {
           const prev = prevLogRes.rows[0];
           if (prev.status === "active" || prev.status === "inactive") {
             const elapsed = capturedAtParam.getTime() - new Date(prev.captured_at).getTime();
-            if (elapsed > 0) durationSeconds = Math.min(300, Math.floor(elapsed / 1000));
+            // Ignore stale gaps (e.g. unstopped tabs/sessions) so a new session starts at 0.
+            if (elapsed > 0 && elapsed <= maxGapMs) {
+              durationSeconds = Math.min(maxDurationSec, Math.floor(elapsed / 1000));
+            }
           }
         }
       }
@@ -204,9 +212,16 @@ export class MonitoringController {
     }
   }
 
-  private static async ensureSessionStartedLog(userId: string) {
+  private static async getGapLimits(organizationId?: string | null) {
+    const screenshotInterval = await MonitoringController.getOrgScreenshotInterval(organizationId);
+    const maxGapMs = Math.max(10 * 60 * 1000, (screenshotInterval + 180) * 1000);
+    const maxDurationSec = Math.max(300, screenshotInterval + 60);
+    return { screenshotInterval, maxGapMs, maxDurationSec };
+  }
+
+  private static async ensureSessionStartedLog(userId: string, organizationId?: string | null) {
     const latestTodayLog = await db.query(
-      `SELECT id, status, screenshot_path FROM screen_logs
+      `SELECT id, status, screenshot_path, captured_at FROM screen_logs
        WHERE user_id = $1 AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
        ORDER BY captured_at DESC
        LIMIT 1;`,
@@ -214,7 +229,19 @@ export class MonitoringController {
     );
 
     const latest = latestTodayLog.rows[0];
-    if (!latest || latest.status === "stopped" || latest.status === "lunch" || latest.screenshot_path === "SESSION_STOPPED" || latest.screenshot_path === "LUNCH_STOP") {
+    const { maxGapMs } = await MonitoringController.getGapLimits(organizationId);
+    const isStaleSession =
+      !!latest?.captured_at &&
+      Date.now() - new Date(latest.captured_at).getTime() > maxGapMs;
+
+    if (
+      !latest ||
+      latest.status === "stopped" ||
+      latest.status === "lunch" ||
+      latest.screenshot_path === "SESSION_STOPPED" ||
+      latest.screenshot_path === "LUNCH_STOP" ||
+      isStaleSession
+    ) {
       await db.query(
         `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds)
          VALUES ($1, 'SESSION_STARTED', 'active', 0);`,
@@ -239,7 +266,7 @@ export class MonitoringController {
         return;
       }
 
-      await MonitoringController.ensureSessionStartedLog(req.user.id);
+      await MonitoringController.ensureSessionStartedLog(req.user.id, req.user.organization_id);
 
       res.status(200).json({ success: true, message: "Monitoring session started." });
     } catch (error) {
@@ -266,9 +293,7 @@ export class MonitoringController {
 
       let durationSeconds = activeSeconds + idleSeconds;
       if (!hasActivityCounters) {
-        const screenshotInterval = await MonitoringController.getOrgScreenshotInterval(req.user.organization_id);
-        const maxGapMs = Math.max(10 * 60 * 1000, (screenshotInterval + 180) * 1000);
-        const maxDurationSec = Math.max(300, screenshotInterval + 60);
+        const { maxGapMs, maxDurationSec } = await MonitoringController.getGapLimits(req.user.organization_id);
 
         const prevLogRes = await db.query(
           `SELECT captured_at, status FROM screen_logs WHERE user_id = $1 ORDER BY captured_at DESC LIMIT 1;`,
@@ -311,7 +336,7 @@ export class MonitoringController {
         [session_id, req.user.id, device_uuid || "unknown"]
       );
 
-      await MonitoringController.ensureSessionStartedLog(req.user.id);
+      await MonitoringController.ensureSessionStartedLog(req.user.id, req.user.organization_id);
 
       // Fetch organization-level settings for screen monitoring rules (Phase 21 Admin Controls)
       let screenshotInterval = 300; // default: 5 minutes (in seconds)
