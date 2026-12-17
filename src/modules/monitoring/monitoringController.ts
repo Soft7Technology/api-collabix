@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from "express";
-import { db } from "../../db/index.js";
+import { db, pool } from "../../db/index.js";
 import multer from "multer";
 import fs from "fs";
 import path from "path";
@@ -80,8 +80,8 @@ export class MonitoringController {
       const hasActivityCounters =
         activeRaw !== undefined && idleRaw !== undefined &&
         Number.isFinite(Number(activeRaw)) && Number.isFinite(Number(idleRaw));
-      const activeSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(activeRaw))) : 0;
-      const idleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
+      let activeSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(activeRaw))) : 0;
+      let idleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
       const statusParam = hasActivityCounters
         ? ((idleSeconds > activeSeconds && idleSeconds > 0) ||
            (activeSeconds === 0 && idleSeconds === 0 && (req.body?.status === "inactive" || req.body?.status === "idle"))
@@ -89,15 +89,32 @@ export class MonitoringController {
             : "active")
         : ((req.body?.status === "inactive" || req.body?.status === "idle") ? "inactive" : "active");
 
+      // If this is a late-arriving offline queued screenshot for a segment that has already
+      // been closed/reconciled by SESSION_STOPPED or SESSION_STARTED, keep the image log
+      // with 0 duration so we never double-count reconciled time.
+      const closedAfterRes = await db.query(
+        `SELECT 1 FROM screen_logs
+         WHERE user_id = $1
+           AND screenshot_path IN ('SESSION_STOPPED', 'SESSION_STARTED')
+           AND captured_at > $2::timestamptz
+         LIMIT 1;`,
+        [userId, capturedAtParam.toISOString()]
+      );
+      const alreadyReconciled = closedAfterRes.rows.length > 0;
+
       // Prefer exact system-wide active/idle samples from Electron. Fall back to
       // the legacy capture interval calculation for older desktop clients.
-      let durationSeconds = activeSeconds + idleSeconds;
-      if (!hasActivityCounters) {
+      let durationSeconds = alreadyReconciled ? 0 : activeSeconds + idleSeconds;
+      if (alreadyReconciled) {
+        activeSeconds = 0;
+        idleSeconds = 0;
+      } else if (!hasActivityCounters) {
         durationSeconds = 0;
         const { maxGapMs, maxDurationSec } = await MonitoringController.getGapLimits(req.user.organization_id);
         const prevLogRes = await db.query(
           `SELECT captured_at, status FROM screen_logs
            WHERE user_id = $1
+             AND captured_at <= $2::timestamptz
              AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = ($2::timestamptz AT TIME ZONE 'Asia/Kolkata')::date
            ORDER BY captured_at DESC
            LIMIT 1;`,
@@ -219,7 +236,59 @@ export class MonitoringController {
     return { screenshotInterval, maxGapMs, maxDurationSec };
   }
 
-  private static async ensureSessionStartedLog(userId: string, organizationId?: string | null) {
+  private static async getTodayPersistedTotals(userId: string) {
+    const { rows } = await db.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN (status = 'active' OR status = 'inactive' OR (status = 'stopped' AND duration_seconds > 0)) THEN duration_seconds ELSE 0 END), 0)::int AS today_seconds,
+         COALESCE(SUM(CASE WHEN status = 'lunch' THEN duration_seconds ELSE 0 END), 0)::int AS today_lunch_seconds
+       FROM screen_logs
+       WHERE user_id = $1
+         AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date;`,
+      [userId]
+    );
+    return {
+      todaySeconds: Number(rows[0]?.today_seconds) || 0,
+      todayLunchSeconds: Number(rows[0]?.today_lunch_seconds) || 0,
+    };
+  }
+
+  private static async getCurrentSessionLoggedTotals(userId: string) {
+    const boundaryRes = await db.query(
+      `SELECT captured_at, screenshot_path
+       FROM screen_logs
+       WHERE user_id = $1
+         AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+         AND screenshot_path IN ('SESSION_STARTED', 'SESSION_STOPPED', 'LUNCH_START', 'LUNCH_STOP')
+       ORDER BY captured_at DESC
+       LIMIT 1;`,
+      [userId]
+    );
+    const boundary = boundaryRes.rows[0];
+    if (!boundary || boundary.screenshot_path !== "SESSION_STARTED") {
+      return { durationSeconds: 0, activeSeconds: 0, idleSeconds: 0 };
+    }
+
+    const { rows } = await db.query(
+      `SELECT
+         COALESCE(SUM(duration_seconds), 0)::int AS duration_seconds,
+         COALESCE(SUM(CASE WHEN COALESCE(active_seconds, 0) > 0 THEN active_seconds WHEN status = 'active' THEN duration_seconds ELSE 0 END), 0)::int AS active_seconds,
+         COALESCE(SUM(CASE WHEN COALESCE(idle_seconds, 0) > 0 THEN idle_seconds WHEN status = 'inactive' THEN duration_seconds ELSE 0 END), 0)::int AS idle_seconds
+       FROM screen_logs
+       WHERE user_id = $1
+         AND status IN ('active', 'inactive')
+         AND screenshot_path != 'SESSION_STARTED'
+         AND captured_at > $2;`,
+      [userId, boundary.captured_at]
+    );
+
+    return {
+      durationSeconds: Number(rows[0]?.duration_seconds) || 0,
+      activeSeconds: Number(rows[0]?.active_seconds) || 0,
+      idleSeconds: Number(rows[0]?.idle_seconds) || 0,
+    };
+  }
+
+  private static async ensureSessionStartedLog(userId: string) {
     const latestTodayLog = await db.query(
       `SELECT id, status, screenshot_path, captured_at FROM screen_logs
        WHERE user_id = $1 AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
@@ -229,19 +298,12 @@ export class MonitoringController {
     );
 
     const latest = latestTodayLog.rows[0];
-    const { maxGapMs } = await MonitoringController.getGapLimits(organizationId);
-    const isStaleSession =
+    const isVeryRecentStart =
+      latest?.screenshot_path === "SESSION_STARTED" &&
       !!latest?.captured_at &&
-      Date.now() - new Date(latest.captured_at).getTime() > maxGapMs;
+      Date.now() - new Date(latest.captured_at).getTime() < 15000;
 
-    if (
-      !latest ||
-      latest.status === "stopped" ||
-      latest.status === "lunch" ||
-      latest.screenshot_path === "SESSION_STOPPED" ||
-      latest.screenshot_path === "LUNCH_STOP" ||
-      isStaleSession
-    ) {
+    if (!isVeryRecentStart) {
       await db.query(
         `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds)
          VALUES ($1, 'SESSION_STARTED', 'active', 0);`,
@@ -266,9 +328,15 @@ export class MonitoringController {
         return;
       }
 
-      await MonitoringController.ensureSessionStartedLog(req.user.id, req.user.organization_id);
+      await MonitoringController.ensureSessionStartedLog(req.user.id);
+      const totals = await MonitoringController.getTodayPersistedTotals(req.user.id);
 
-      res.status(200).json({ success: true, message: "Monitoring session started." });
+      res.status(200).json({
+        success: true,
+        message: "Monitoring session started.",
+        todaySeconds: totals.todaySeconds,
+        todayLunchSeconds: totals.todayLunchSeconds,
+      });
     } catch (error) {
       next(error);
     }
@@ -281,6 +349,10 @@ export class MonitoringController {
         return;
       }
 
+      const sessionRaw = req.body?.session_seconds;
+      const hasSessionSeconds =
+        sessionRaw !== undefined && Number.isFinite(Number(sessionRaw)) && Number(sessionRaw) >= 0;
+
       const activeRaw = req.body?.active_seconds;
       const idleRaw = req.body?.idle_seconds;
       const hasActivityCounters =
@@ -292,7 +364,18 @@ export class MonitoringController {
       let idleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
 
       let durationSeconds = activeSeconds + idleSeconds;
-      if (!hasActivityCounters) {
+      if (hasSessionSeconds) {
+        const logged = await MonitoringController.getCurrentSessionLoggedTotals(req.user.id);
+        const targetSessionSeconds = Math.max(0, Math.floor(Number(sessionRaw)));
+        durationSeconds = Math.max(0, targetSessionSeconds - logged.durationSeconds);
+        if (req.body?.is_idle === true) {
+          idleSeconds = durationSeconds;
+          activeSeconds = 0;
+        } else {
+          activeSeconds = durationSeconds;
+          idleSeconds = 0;
+        }
+      } else if (!hasActivityCounters) {
         const { maxGapMs, maxDurationSec } = await MonitoringController.getGapLimits(req.user.organization_id);
 
         const prevLogRes = await db.query(
@@ -321,7 +404,98 @@ export class MonitoringController {
         [req.user.id, durationSeconds, activeSeconds, idleSeconds]
       );
 
-      res.status(200).json({ message: "Monitoring stopped successfully." });
+      const totals = await MonitoringController.getTodayPersistedTotals(req.user.id);
+
+      res.status(200).json({
+        success: true,
+        message: "Monitoring stopped successfully.",
+        todaySeconds: totals.todaySeconds,
+        todayLunchSeconds: totals.todayLunchSeconds,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async syncOfflineBreak(req: Request, res: Response, next: NextFunction) {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: { message: "Unauthorized", status: 401 } });
+        return;
+      }
+
+      const userId = req.user.id;
+      const breakSeconds = Math.max(
+        0,
+        Math.min(12 * 3600, Math.floor(Number(req.body?.break_seconds) || 0))
+      );
+      const sessionRaw = req.body?.session_seconds;
+      const hasSessionSeconds =
+        sessionRaw !== undefined && Number.isFinite(Number(sessionRaw)) && Number(sessionRaw) >= 0;
+      const shouldResume = req.body?.resume !== false;
+      const isIdle = req.body?.is_idle === true;
+
+      const logged = hasSessionSeconds
+        ? await MonitoringController.getCurrentSessionLoggedTotals(userId)
+        : { durationSeconds: 0, activeSeconds: 0, idleSeconds: 0 };
+
+      let remainingWorkSeconds = 0;
+      if (hasSessionSeconds) {
+        remainingWorkSeconds = Math.max(0, Math.floor(Number(sessionRaw)) - logged.durationSeconds);
+      }
+
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN;");
+
+        if (hasSessionSeconds) {
+          const activeTail = isIdle ? 0 : remainingWorkSeconds;
+          const idleTail = isIdle ? remainingWorkSeconds : 0;
+          await client.query(
+            `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds, active_seconds, idle_seconds, captured_at)
+             VALUES ($1, 'SESSION_STOPPED', 'stopped', $2, $3, $4, NOW() - INTERVAL '3 milliseconds');`,
+            [userId, remainingWorkSeconds, activeTail, idleTail]
+          );
+        }
+
+        if (breakSeconds > 0) {
+          await client.query(
+            `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds, captured_at)
+             VALUES ($1, 'LUNCH_START', 'lunch', 0, NOW() - INTERVAL '2 milliseconds');`,
+            [userId]
+          );
+          await client.query(
+            `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds, captured_at)
+             VALUES ($1, 'LUNCH_STOP', 'lunch', $2, NOW() - INTERVAL '1 millisecond');`,
+            [userId, breakSeconds]
+          );
+        }
+
+        if (shouldResume) {
+          await client.query(
+            `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds, captured_at)
+             VALUES ($1, 'SESSION_STARTED', 'active', 0, NOW());`,
+            [userId]
+          );
+        }
+
+        await client.query("COMMIT;");
+      } catch (txError) {
+        await client.query("ROLLBACK;");
+        throw txError;
+      } finally {
+        client.release();
+      }
+
+      const totals = await MonitoringController.getTodayPersistedTotals(userId);
+
+      res.status(200).json({
+        success: true,
+        message: "Offline break synced successfully.",
+        breakSecondsAdded: breakSeconds,
+        todaySeconds: totals.todaySeconds,
+        todayLunchSeconds: totals.todayLunchSeconds,
+      });
     } catch (error) {
       next(error);
     }
@@ -341,7 +515,7 @@ export class MonitoringController {
         [session_id, req.user.id, device_uuid || "unknown"]
       );
 
-      await MonitoringController.ensureSessionStartedLog(req.user.id, req.user.organization_id);
+      await MonitoringController.ensureSessionStartedLog(req.user.id);
 
       // Fetch organization-level settings for screen monitoring rules (Phase 21 Admin Controls)
       let screenshotInterval = 300; // default: 5 minutes (in seconds)
