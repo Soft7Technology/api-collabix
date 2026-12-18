@@ -1,276 +1,235 @@
+import crypto from "crypto";
 import { db, pool } from "../db/index.js";
+import { hashToken } from "./authService.js";
+import { emailService } from "./emailService.js";
+import { config } from "../config/index.js";
+import { DateRange, nextDate } from "../utils/dateRange.js";
 
-export interface CreateMeetingInput {
-  title: string;
-  projectId?: string | null;
-  platform?: string;
-  meetingLink?: string;
-  meetingCode?: string;
-  passcode?: string;
-  hostId?: string;
-  teamDepartment?: string;
-  description?: string;
-  agenda?: string[];
-  date: string;
-  startTime: string;
-  endTime: string;
-  durationMinutes?: number;
-  timezone?: string;
-  status?: "upcoming" | "live" | "completed" | "cancelled";
-  recordingUrl?: string;
-  notes?: string;
-  attendees?: string[];
+export interface TeamMemberInput {
+  name: string;
+  role: string;
+  email: string;
+  avatarColor: string;
+  initials: string;
 }
 
-export interface UpdateMeetingInput {
-  title?: string;
-  projectId?: string | null;
-  platform?: string;
-  meetingLink?: string;
-  meetingCode?: string;
-  passcode?: string;
-  hostId?: string;
-  teamDepartment?: string;
-  description?: string;
-  agenda?: string[];
-  date?: string;
-  startTime?: string;
-  endTime?: string;
-  durationMinutes?: number;
-  timezone?: string;
-  status?: "upcoming" | "live" | "completed" | "cancelled";
-  recordingUrl?: string;
-  notes?: string;
-  attendees?: string[];
-}
+export class MemberService {
+  private static mapMemberWithMonitoring(r: any, includeOngoing: boolean) {
+    const screenshotInterval = Number(r.org_screenshot_interval) || 300;
+    const staleWindowMs = Math.max(7 * 60 * 1000, (screenshotInterval + 180) * 1000);
+    const nowMs = Date.now();
 
-export interface MeetingFilters {
-  tab?: "upcoming" | "past";
-  team?: string;
-  status?: string;
-  search?: string;
-  date?: string;
-  organizationId?: string | null;
-  userCtx?: any;
-}
+    const latestLogMs = r.latest_log_time ? new Date(r.latest_log_time).getTime() : 0;
+    const activePingMs = r.active_session_last_ping ? new Date(r.active_session_last_ping).getTime() : 0;
 
-export class MeetingService {
-  /**
-   * Helper to format duration string (e.g., "30 min", "1 hr", "1 hr 30 min", "On-demand")
-   */
-  private static formatDuration(minutes: number): string {
-    if (!minutes || minutes <= 0) return "On-demand";
-    if (minutes < 60) return `${minutes} min`;
-    const hours = Math.floor(minutes / 60);
-    const remainingMins = minutes % 60;
-    if (remainingMins === 0) return hours === 1 ? "1 hr" : `${hours} hrs`;
-    return `${hours} hr ${remainingMins} min`;
-  }
+    const isLunch =
+      r.latest_log_status === "lunch" && r.latest_log_path === "LUNCH_START";
+    const isStopped =
+      r.latest_log_status === "stopped" || r.latest_log_path === "SESSION_STOPPED";
+    const isWorkingLog =
+      r.latest_log_status === "active" || r.latest_log_status === "inactive";
 
-  /**
-   * Helper to format date display (e.g., "Everyday · Available Anytime", "Today · 12:00 PM – 12:30 PM")
-   */
-  private static formatDateDisplay(dateStr: string, startTime: string, endTime: string): string {
-    try {
-      if (!dateStr || dateStr.toLowerCase() === "everyday" || dateStr.toLowerCase() === "daily" || dateStr.toLowerCase() === "anytime") {
-        return "Everyday · Available Anytime";
+    const hasRecentSession =
+      !isLunch &&
+      !isStopped &&
+      ((latestLogMs > 0 && nowMs - latestLogMs < staleWindowMs && isWorkingLog) ||
+        (activePingMs > 0 && nowMs - activePingMs < staleWindowMs));
+
+    const status = hasRecentSession ? "Active" : isLunch ? "Break" : "Offline";
+
+    const todayIst = new Date(nowMs).toLocaleDateString("en-CA", {
+      timeZone: "Asia/Kolkata",
+    });
+    const latestLogIst = r.latest_log_time
+      ? new Date(r.latest_log_time).toLocaleDateString("en-CA", {
+          timeZone: "Asia/Kolkata",
+        })
+      : "";
+    const activePingIst = r.active_session_last_ping
+      ? new Date(r.active_session_last_ping).toLocaleDateString("en-CA", {
+          timeZone: "Asia/Kolkata",
+        })
+      : "";
+
+    let ongoingSeconds = 0;
+    let ongoingIdleSeconds = 0;
+    let ongoingLunchSeconds = 0;
+
+    if (includeOngoing && status === "Active") {
+      // Measure elapsed time in the current unflushed capture interval so
+      // teammate timers update continuously between screenshot uploads.
+      const anchorMs =
+        latestLogMs > 0 && latestLogIst === todayIst && isWorkingLog
+          ? latestLogMs
+          : activePingMs > 0 && activePingIst === todayIst
+            ? activePingMs
+            : 0;
+
+      if (anchorMs > 0) {
+        const rawOngoing = Math.max(0, Math.floor((nowMs - anchorMs) / 1000));
+        ongoingSeconds = Math.min(rawOngoing, Math.floor(staleWindowMs / 1000));
+        if (r.latest_log_status === "inactive") {
+          ongoingIdleSeconds = ongoingSeconds;
+        }
       }
-
-      if (startTime?.toLowerCase() === "anytime") {
-        return `${dateStr} · Available Anytime`;
-      }
-
-      const today = new Date().toISOString().split("T")[0];
-      const tomorrow = new Date(Date.now() + 86400000).toISOString().split("T")[0];
-      const yesterday = new Date(Date.now() - 86400000).toISOString().split("T")[0];
-
-      let prefix = "";
-      if (dateStr === today) {
-        prefix = "Today";
-      } else if (dateStr === tomorrow) {
-        prefix = "Tomorrow";
-      } else if (dateStr === yesterday) {
-        prefix = "Yesterday";
-      } else {
-        const d = new Date(dateStr + "T00:00:00");
-        prefix = d.toLocaleDateString("en-US", {
-          weekday: "short",
-          day: "numeric",
-          month: "short",
-        });
-      }
-
-      return `${prefix} · ${startTime || ""} – ${endTime || ""}`.trim();
-    } catch {
-      return `${dateStr} · ${startTime || ""} – ${endTime || ""}`.trim();
+    } else if (
+      includeOngoing &&
+      status === "Break" &&
+      latestLogMs > 0 &&
+      latestLogIst === todayIst
+    ) {
+      const rawLunch = Math.max(0, Math.floor((nowMs - latestLogMs) / 1000));
+      ongoingLunchSeconds = Math.min(rawLunch, 4 * 3600);
     }
-  }
-
-  /**
-   * Format raw meeting SQL row into rich frontend-compatible Meeting object
-   */
-  private static formatMeetingRow(row: any) {
-    const agenda = Array.isArray(row.agenda)
-      ? row.agenda
-      : typeof row.agenda === "string"
-      ? JSON.parse(row.agenda || "[]")
-      : [];
-
-    const durationMins = row.duration_minutes || 30;
 
     return {
-      id: row.id,
-      title: row.title,
-      projectId: row.project_id || null,
-      projectName: row.project_name || null,
-      platform: row.platform || "teams",
-      meetingLink:
-        row.meeting_link ||
-        `https://teams.microsoft.com/l/meetup-join/collabix-${row.id}`,
-      meetingCode: row.meeting_code || "",
-      passcode: row.passcode || "",
-      team: row.team_department || "General",
-      teamDepartment: row.team_department || "General",
-      description: row.description || "",
-      agenda,
-      date: row.date,
-      startTime: row.start_time,
-      endTime: row.end_time,
-      dateDisplay: MeetingService.formatDateDisplay(row.date, row.start_time, row.end_time),
-      duration: MeetingService.formatDuration(durationMins),
-      durationMinutes: durationMins,
-      timezone: row.timezone || "Asia/Kolkata",
-      status: row.status || "upcoming",
-      recordingUrl: row.recording_url || "",
-      notes: row.notes || "",
-      organizationId: row.organization_id,
-      organizer: {
-        id: row.host_id || "system",
-        name: row.host_name || "Organizer",
-        email: row.host_email || "",
-        avatarColor: row.host_avatar_color || "#7C3AED",
-        initials: row.host_initials || (row.host_name ? row.host_name.slice(0, 2).toUpperCase() : "OR"),
-      },
-      participants: (row.attendees_json || []).map((att: any) => ({
-        id: att.id,
-        name: att.name,
-        email: att.email || "",
-        avatarColor: att.avatar_color || "#7C3AED",
-        initials: att.initials || (att.name ? att.name.slice(0, 2).toUpperCase() : "TM"),
-        role: att.role || "attendee",
-        status: att.status || "invited",
-      })),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
+      id: r.id,
+      name: r.name,
+      role: r.system_role_name || r.role || "Teammates",
+      designation: r.role,
+      position: r.role,
+      email: r.email,
+      avatarColor: r.avatar_color,
+      initials: r.initials,
+      roleId: r.role_id,
+      roleRank: r.system_role_rank ?? 4,
+      isSuperAdmin: !!r.is_super_admin,
+      departmentId: r.department_id,
+      department: r.department_name,
+      managerId: r.manager_id || null,
+      managerName: r.manager_name || null,
+      status,
+      latestLogStatus: r.latest_log_status || null,
+      serverNow: new Date(nowMs).toISOString(),
+      todaySeconds: (r.today_seconds || 0) + ongoingSeconds,
+      todayLunchSeconds: (r.today_lunch_seconds || 0) + ongoingLunchSeconds,
+      todayIdleSeconds: (r.today_idle_seconds || 0) + ongoingIdleSeconds,
+      clockInTime: r.first_clock_in
+        ? new Date(r.first_clock_in).toLocaleTimeString("en-US", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+            timeZone: "Asia/Kolkata",
+          })
+        : null,
+      clockOutTime: r.last_clock_out
+        ? new Date(r.last_clock_out).toLocaleTimeString("en-US", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+            timeZone: "Asia/Kolkata",
+          })
+        : null,
+      firstClockIn: r.first_clock_in || null,
+      lastClockOut: r.last_clock_out || null,
+      canCreateTasks: !!r.can_create_tasks,
     };
   }
 
-  /**
-   * Get all meetings filtered by organization, tab, team, status, search
-   */
-  static async getAll(filters: MeetingFilters = {}) {
-    const { tab, team, status, search, date, organizationId } = filters;
+  static async getAll(
+    organizationId: string | null,
+    userCtx?: {
+      id: string;
+      roleName: string;
+      roleRank: number;
+      departmentId: string | null;
+      organizationId?: string | null;
+      isSuperAdmin?: boolean;
+    },
+    dateRange?: DateRange,
+    departmentId?: string,
+  ) {
+    if (!organizationId) {
+      return [];
+    }
+
+    const params: any[] = [organizationId];
+    const dateConditions: string[] = [];
+    if (dateRange?.startDate) {
+      params.push(dateRange.startDate);
+      dateConditions.push(`sl.captured_at >= ($${params.length}::date::timestamp AT TIME ZONE 'Asia/Kolkata')`);
+    }
+    if (dateRange?.endDate) {
+      params.push(nextDate(dateRange.endDate));
+      dateConditions.push(`sl.captured_at < ($${params.length}::date::timestamp AT TIME ZONE 'Asia/Kolkata')`);
+    }
+    if (dateConditions.length === 0) {
+      dateConditions.push(`sl.captured_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')`);
+      dateConditions.push(`sl.captured_at < ((date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') + INTERVAL '1 day') AT TIME ZONE 'Asia/Kolkata')`);
+    }
+    const dateCondition = dateConditions.join(" AND ");
+
+    const todayIst = new Date().toLocaleDateString("en-CA", {
+      timeZone: "Asia/Kolkata",
+    });
+    const includeOngoing =
+      (!dateRange?.startDate || dateRange.startDate <= todayIst) &&
+      (!dateRange?.endDate || dateRange.endDate >= todayIst);
 
     let queryStr = `
-      SELECT
-        m.*,
-        p_meet.name AS project_name,
-        u.name AS host_name,
-        u.email AS host_email,
-        u.avatar_color AS host_avatar_color,
-        u.initials AS host_initials,
-        COALESCE(
-          json_agg(
-            json_build_object(
-              'id', att_u.id,
-              'name', att_u.name,
-              'email', att_u.email,
-              'avatar_color', att_u.avatar_color,
-              'initials', att_u.initials,
-              'role', ma.role,
-              'status', ma.status
-            )
-          ) FILTER (WHERE att_u.id IS NOT NULL),
-          '[]'::json
-        ) AS attendees_json
-      FROM meetings m
-      LEFT JOIN projects p_meet ON m.project_id = p_meet.id
-      LEFT JOIN users u ON m.host_id = u.id
-      LEFT JOIN meeting_attendees ma ON m.id = ma.meeting_id
-      LEFT JOIN users att_u ON ma.member_id = att_u.id
-    `;
+    SELECT u.*, d.name as department_name, sys_role.name as system_role_name, sys_role.rank as system_role_rank,
+      mgr.name as manager_name,
+      o.screenshot_interval as org_screenshot_interval,
+      (SELECT status FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_status,
+      (SELECT screenshot_path FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_path,
+      (SELECT captured_at FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_time,
+      (SELECT GREATEST(ms.started_at, COALESCE((SELECT MAX(mh.captured_at) FROM monitoring_heartbeats mh WHERE mh.session_id = ms.id), ms.started_at))
+       FROM monitoring_sessions ms
+       WHERE ms.user_id = u.id AND ms.stopped_at IS NULL
+       ORDER BY ms.started_at DESC LIMIT 1) as active_session_last_ping,
+      (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.status = 'active' OR sl.status = 'inactive' OR (sl.status = 'stopped' AND sl.duration_seconds > 0)) AND ${dateCondition}) as today_seconds,
+      (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND sl.status = 'lunch' AND ${dateCondition}) as today_lunch_seconds,
+      (SELECT COALESCE(SUM(CASE WHEN COALESCE(sl.idle_seconds, 0) > 0 THEN sl.idle_seconds WHEN sl.status = 'inactive' THEN sl.duration_seconds ELSE 0 END), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND ${dateCondition}) as today_idle_seconds,
+      (SELECT MIN(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND ${dateCondition}) as first_clock_in,
+      (SELECT MAX(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND ${dateCondition}) as last_clock_out
+    FROM users u
+    LEFT JOIN organizations o ON u.organization_id = o.id
+    LEFT JOIN departments d ON u.department_id = d.id
+    LEFT JOIN roles sys_role ON u.role_id = sys_role.id
+    LEFT JOIN users mgr ON u.manager_id = mgr.id
+    WHERE u.organization_id = $1 AND u.status = 'ACTIVE'
+  `;
 
-    const conditions: string[] = [];
-    const params: any[] = [];
+    const isAdminOrManager =
+      !userCtx ||
+      userCtx.isSuperAdmin ||
+      (userCtx.roleRank !== undefined && userCtx.roleRank <= 2) ||
+      (userCtx.roleName &&
+        ["admin", "super admin", "manager"].includes(
+          userCtx.roleName.toLowerCase(),
+        ));
 
-    if (organizationId) {
-      params.push(organizationId);
-      conditions.push(`m.organization_id = $${params.length}`);
-    }
+    if (!isAdminOrManager && userCtx?.id) {
+      params.push(userCtx.id);
+      const userIdx = params.length;
 
-    // Tab filtering: upcoming vs past
-    if (tab === "upcoming") {
-      conditions.push(`(m.status IN ('upcoming', 'live') OR m.date ILIKE '%everyday%' OR m.date ILIKE '%daily%' OR m.date ILIKE '%anytime%' OR (m.status != 'cancelled' AND m.date >= (NOW() AT TIME ZONE 'Asia/Kolkata')::date::text))`);
-    } else if (tab === "past") {
-      conditions.push(`(m.date NOT ILIKE '%everyday%' AND m.date NOT ILIKE '%daily%' AND m.date NOT ILIKE '%anytime%' AND (m.status IN ('completed', 'cancelled') OR m.date < (NOW() AT TIME ZONE 'Asia/Kolkata')::date::text))`);
-    }
-
-    // Status filtering
-    if (status && status !== "all") {
-      params.push(status);
-      conditions.push(`m.status = $${params.length}`);
-    }
-
-    // Team department filtering
-    if (team && team !== "all") {
-      params.push(`%${team}%`);
-      conditions.push(`m.team_department ILIKE $${params.length}`);
-    }
-
-    // Date filtering
-    if (date && date !== "all") {
-      params.push(date);
-      conditions.push(`m.date = $${params.length}`);
-    }
-
-    // Search query
-    if (search && search.trim()) {
-      params.push(`%${search.trim()}%`);
-      conditions.push(`(m.title ILIKE $${params.length} OR m.description ILIKE $${params.length} OR m.team_department ILIKE $${params.length})`);
-    }
-
-    // Participant & Host access control:
-    // If not super admin / admin (roleRank <= 1), user can only see meetings they host or are invited to
-    if (filters.userCtx && !filters.userCtx.isSuperAdmin && (filters.userCtx.roleRank ?? 4) > 1) {
-      params.push(filters.userCtx.id);
-      conditions.push(`(
-        m.host_id = $${params.length}
-        OR EXISTS (
-          SELECT 1 FROM meeting_attendees ma_filter
-          WHERE ma_filter.meeting_id = m.id AND ma_filter.member_id = $${params.length}
+      queryStr += ` AND (
+      u.id = $${userIdx}
+      OR u.id IN (
+        SELECT pm2.member_id
+        FROM project_members pm2
+        WHERE pm2.project_id IN (
+          SELECT pm1.project_id
+          FROM project_members pm1
+          WHERE pm1.member_id = $${userIdx}
         )
-      )`);
+      )
+    )`;
     }
 
-    if (conditions.length > 0) {
-      queryStr += " WHERE " + conditions.join(" AND ");
-    }
+    queryStr += " AND u.status = 'ACTIVE'";
 
-    queryStr += `
-      GROUP BY m.id, u.id, p_meet.id
-      ORDER BY
-        CASE WHEN m.status = 'live' THEN 0 WHEN m.status = 'upcoming' THEN 1 ELSE 2 END,
-        m.date ASC,
-        m.start_time ASC;
-    `;
+    // Optional department filter
+    if (departmentId) {
+      params.push(departmentId);
+      queryStr += ` AND u.department_id = $${params.length}`;
+    }
 
     const { rows } = await db.query(queryStr, params);
-    return rows.map((r) => MeetingService.formatMeetingRow(r));
+
+    return rows.map((r) => this.mapMemberWithMonitoring(r, includeOngoing));
   }
 
-  /**
-   * Get single meeting by ID
-   */
   static async getById(
     id: string,
     organizationId?: string | null,
@@ -281,404 +240,672 @@ export class MeetingService {
       departmentId: string | null;
       organizationId?: string | null;
       isSuperAdmin?: boolean;
-    }
+    },
   ) {
     let queryStr = `
-      SELECT
-        m.*,
-        p_meet.name AS project_name,
-        u.name AS host_name,
-        u.email AS host_email,
-        u.avatar_color AS host_avatar_color,
-        u.initials AS host_initials,
-        COALESCE(
-          json_agg(
-            json_build_object(
-              'id', att_u.id,
-              'name', att_u.name,
-              'email', att_u.email,
-              'avatar_color', att_u.avatar_color,
-              'initials', att_u.initials,
-              'role', ma.role,
-              'status', ma.status
-            )
-          ) FILTER (WHERE att_u.id IS NOT NULL),
-          '[]'::json
-        ) AS attendees_json
-      FROM meetings m
-      LEFT JOIN projects p_meet ON m.project_id = p_meet.id
-      LEFT JOIN users u ON m.host_id = u.id
-      LEFT JOIN meeting_attendees ma ON m.id = ma.meeting_id
-      LEFT JOIN users att_u ON ma.member_id = att_u.id
-      WHERE m.id = $1
+      SELECT u.*, d.name as department_name, sys_role.name as system_role_name, sys_role.rank as system_role_rank,
+        mgr.name as manager_name,
+        o.screenshot_interval as org_screenshot_interval,
+        (SELECT status FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_status,
+        (SELECT screenshot_path FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_path,
+        (SELECT captured_at FROM screen_logs sl WHERE sl.user_id = u.id ORDER BY sl.captured_at DESC LIMIT 1) as latest_log_time,
+        (SELECT GREATEST(ms.started_at, COALESCE((SELECT MAX(mh.captured_at) FROM monitoring_heartbeats mh WHERE mh.session_id = ms.id), ms.started_at))
+         FROM monitoring_sessions ms
+         WHERE ms.user_id = u.id AND ms.stopped_at IS NULL
+         ORDER BY ms.started_at DESC LIMIT 1) as active_session_last_ping,
+        (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.status = 'active' OR sl.status = 'inactive' OR (sl.status = 'stopped' AND sl.duration_seconds > 0)) AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as today_seconds,
+        (SELECT COALESCE(SUM(sl.duration_seconds), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND sl.status = 'lunch' AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as today_lunch_seconds,
+        (SELECT COALESCE(SUM(CASE WHEN COALESCE(sl.idle_seconds, 0) > 0 THEN sl.idle_seconds WHEN sl.status = 'inactive' THEN sl.duration_seconds ELSE 0 END), 0)::int FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as today_idle_seconds,
+        (SELECT MIN(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as first_clock_in,
+        (SELECT MAX(sl.captured_at) FROM screen_logs sl WHERE sl.user_id = u.id AND (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) as last_clock_out
+      FROM users u
+      LEFT JOIN organizations o ON u.organization_id = o.id
+      LEFT JOIN departments d ON u.department_id = d.id
+      LEFT JOIN roles sys_role ON u.role_id = sys_role.id
+      LEFT JOIN users mgr ON u.manager_id = mgr.id
+      WHERE u.id = $1
     `;
     const params: any[] = [id];
 
-    if (organizationId) {
+    if (organizationId && !userCtx?.isSuperAdmin) {
+      queryStr += ` AND u.organization_id = $2`;
       params.push(organizationId);
-      queryStr += ` AND m.organization_id = $${params.length}`;
+    } else if (!userCtx?.isSuperAdmin) {
+      return null;
     }
 
-    if (userCtx && !userCtx.isSuperAdmin && (userCtx.roleRank ?? 4) > 1) {
+    if (!userCtx?.isSuperAdmin && userCtx?.roleName?.toLowerCase() !== "admin") {
+      queryStr += " AND u.status = 'ACTIVE'";
+    }
+
+    const isTargetAdminOrManager =
+      !userCtx ||
+      userCtx.isSuperAdmin ||
+      (userCtx.roleRank !== undefined && userCtx.roleRank <= 2) ||
+      (userCtx.roleName &&
+        (userCtx.roleName.toLowerCase() === "admin" ||
+          userCtx.roleName.toLowerCase() === "super admin" ||
+          userCtx.roleName.toLowerCase() === "manager"));
+
+    if (!isTargetAdminOrManager && userCtx?.id && userCtx.id !== id) {
       params.push(userCtx.id);
-      queryStr += ` AND (
-        m.host_id = $${params.length}
-        OR EXISTS (
-          SELECT 1 FROM meeting_attendees ma_auth
-          WHERE ma_auth.meeting_id = m.id AND ma_auth.member_id = $${params.length}
+      const userIdx = params.length;
+      queryStr += ` AND u.id IN (
+        SELECT pm2.member_id 
+        FROM project_members pm2 
+        WHERE pm2.project_id IN (
+          SELECT pm1.project_id 
+          FROM project_members pm1 
+          WHERE pm1.member_id = $${userIdx}
         )
       )`;
     }
 
-    queryStr += ` GROUP BY m.id, u.id, p_meet.id;`;
-
     const { rows } = await db.query(queryStr, params);
     if (!rows[0]) return null;
-    return MeetingService.formatMeetingRow(rows[0]);
+    return this.mapMemberWithMonitoring(rows[0], true);
   }
 
-  /**
-   * Create a new meeting
-   */
-  static async create(meeting: CreateMeetingInput, organizationId?: string | null, hostUser?: any) {
-    const id = `meet-${Date.now()}`;
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN;");
-
-      const platform = meeting.platform || "teams";
-      const meetingLink =
-        meeting.meetingLink?.trim() ||
-        (platform === "teams"
-          ? `https://teams.microsoft.com/l/meetup-join/collabix-${meeting.title.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${id.slice(-4)}`
-          : "");
-
-      const hostId = meeting.hostId || hostUser?.id || null;
-      const agendaJson = JSON.stringify(meeting.agenda || []);
-      const durationMinutes = meeting.durationMinutes || 30;
-
-      const { rows } = await client.query(
-        `INSERT INTO meetings (
-          id, title, project_id, platform, meeting_link, meeting_code, passcode,
-          host_id, team_department, description, agenda, date,
-          start_time, end_time, duration_minutes, timezone, status,
-          recording_url, notes, organization_id, created_at, updated_at
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7,
-          $8, $9, $10, $11, $12,
-          $13, $14, $15, $16, $17,
-          $18, $19, $20, NOW(), NOW()
-        ) RETURNING *;`,
-        [
-          id,
-          meeting.title,
-          meeting.projectId || null,
-          platform,
-          meetingLink,
-          meeting.meetingCode || "",
-          meeting.passcode || "",
-          hostId,
-          meeting.teamDepartment || "Development Team",
-          meeting.description || "",
-          agendaJson,
-          meeting.date,
-          meeting.startTime,
-          meeting.endTime,
-          durationMinutes,
-          meeting.timezone || "Asia/Kolkata",
-          meeting.status || "upcoming",
-          meeting.recordingUrl || "",
-          meeting.notes || "",
-          organizationId || null,
-        ],
-      );
-
-      const created = rows[0];
-
-      // Add Host as attendee if not already in list
-      const attendeeSet = new Set(meeting.attendees || []);
-      if (hostId) attendeeSet.add(hostId);
-
-      for (const memberId of attendeeSet) {
-        const role = memberId === hostId ? "host" : "attendee";
-        await client.query(
-          `INSERT INTO meeting_attendees (meeting_id, member_id, role, status)
-           VALUES ($1, $2, $3, 'invited')
-           ON CONFLICT (meeting_id, member_id) DO NOTHING;`,
-          [id, memberId, role],
-        );
-      }
-
-      await client.query("COMMIT;");
-      return await MeetingService.getById(created.id, organizationId);
-    } catch (error) {
-      await client.query("ROLLBACK;");
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
-  /**
-   * Update an existing meeting
-   */
-  static async update(
+  static async updateTaskRights(
     id: string,
-    patch: UpdateMeetingInput,
-    organizationId?: string | null,
-    userCtx?: {
-      id: string;
-      roleName: string;
-      roleRank: number;
-      departmentId: string | null;
-      organizationId?: string | null;
-      isSuperAdmin?: boolean;
-    }
+    organizationId: string,
+    canCreateTasks: boolean,
   ) {
-    if (!organizationId) return null;
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN;");
+    const { rows } = await db.query(
+      `UPDATE users
+       SET can_create_tasks = $1
+       WHERE id = $2 AND organization_id = $3
+       RETURNING id, name, can_create_tasks AS "canCreateTasks";`,
+      [canCreateTasks, id, organizationId],
+    );
 
-      let checkQuery = "SELECT id, host_id FROM meetings WHERE id = $1 AND organization_id = $2";
-      const checkParams: any[] = [id, organizationId];
-
-      if (userCtx && !userCtx.isSuperAdmin && (userCtx.roleRank ?? 4) > 1) {
-        checkParams.push(userCtx.id);
-        checkQuery += ` AND (host_id = $3 OR EXISTS (SELECT 1 FROM meeting_attendees WHERE meeting_id = $1 AND member_id = $3))`;
-      }
-      checkQuery += ";";
-
-      const { rows: checkRows } = await client.query(checkQuery, checkParams);
-      if (!checkRows[0]) {
-        await client.query("ROLLBACK;");
-        return null;
-      }
-
-      const fieldsToUpdate: string[] = [];
-      const values: any[] = [];
-      let index = 1;
-
-      if (patch.title !== undefined) {
-        fieldsToUpdate.push(`title = $${index++}`);
-        values.push(patch.title);
-      }
-      if (patch.projectId !== undefined) {
-        fieldsToUpdate.push(`project_id = $${index++}`);
-        values.push(patch.projectId || null);
-      }
-      if (patch.platform !== undefined) {
-        fieldsToUpdate.push(`platform = $${index++}`);
-        values.push(patch.platform);
-      }
-      if (patch.meetingLink !== undefined) {
-        fieldsToUpdate.push(`meeting_link = $${index++}`);
-        values.push(patch.meetingLink);
-      }
-      if (patch.meetingCode !== undefined) {
-        fieldsToUpdate.push(`meeting_code = $${index++}`);
-        values.push(patch.meetingCode);
-      }
-      if (patch.passcode !== undefined) {
-        fieldsToUpdate.push(`passcode = $${index++}`);
-        values.push(patch.passcode);
-      }
-      if (patch.hostId !== undefined) {
-        fieldsToUpdate.push(`host_id = $${index++}`);
-        values.push(patch.hostId);
-      }
-      if (patch.teamDepartment !== undefined) {
-        fieldsToUpdate.push(`team_department = $${index++}`);
-        values.push(patch.teamDepartment);
-      }
-      if (patch.description !== undefined) {
-        fieldsToUpdate.push(`description = $${index++}`);
-        values.push(patch.description);
-      }
-      if (patch.agenda !== undefined) {
-        fieldsToUpdate.push(`agenda = $${index++}`);
-        values.push(JSON.stringify(patch.agenda));
-      }
-      if (patch.date !== undefined) {
-        fieldsToUpdate.push(`date = $${index++}`);
-        values.push(patch.date);
-      }
-      if (patch.startTime !== undefined) {
-        fieldsToUpdate.push(`start_time = $${index++}`);
-        values.push(patch.startTime);
-      }
-      if (patch.endTime !== undefined) {
-        fieldsToUpdate.push(`end_time = $${index++}`);
-        values.push(patch.endTime);
-      }
-      if (patch.durationMinutes !== undefined) {
-        fieldsToUpdate.push(`duration_minutes = $${index++}`);
-        values.push(patch.durationMinutes);
-      }
-      if (patch.timezone !== undefined) {
-        fieldsToUpdate.push(`timezone = $${index++}`);
-        values.push(patch.timezone);
-      }
-      if (patch.status !== undefined) {
-        fieldsToUpdate.push(`status = $${index++}`);
-        values.push(patch.status);
-      }
-      if (patch.recordingUrl !== undefined) {
-        fieldsToUpdate.push(`recording_url = $${index++}`);
-        values.push(patch.recordingUrl);
-      }
-      if (patch.notes !== undefined) {
-        fieldsToUpdate.push(`notes = $${index++}`);
-        values.push(patch.notes);
-      }
-
-      fieldsToUpdate.push(`updated_at = NOW()`);
-
-      if (fieldsToUpdate.length > 0) {
-        values.push(id, organizationId);
-        const query = `UPDATE meetings SET ${fieldsToUpdate.join(", ")} WHERE id = $${index} AND organization_id = $${index + 1} RETURNING *;`;
-        await client.query(query, values);
-      }
-
-      if (patch.attendees !== undefined) {
-        await client.query(
-          "DELETE FROM meeting_attendees WHERE meeting_id = $1;",
-          [id],
-        );
-        for (const memberId of patch.attendees) {
-          await client.query(
-            `INSERT INTO meeting_attendees (meeting_id, member_id, role, status)
-             VALUES ($1, $2, 'attendee', 'invited')
-             ON CONFLICT (meeting_id, member_id) DO NOTHING;`,
-            [id, memberId],
-          );
-        }
-      }
-
-      await client.query("COMMIT;");
-      return await MeetingService.getById(id, organizationId);
-    } catch (error) {
-      await client.query("ROLLBACK;");
-      throw error;
-    } finally {
-      client.release();
+    if (!rows[0]) {
+      throw new Error(`Member with ID '${id}' not found in organization.`);
     }
+
+    return rows[0];
   }
 
-  /**
-   * Delete or Cancel a meeting
-   */
-  static async delete(
-    id: string,
-    organizationId?: string | null,
-    userCtx?: {
-      id: string;
-      roleName: string;
-      roleRank: number;
-      departmentId: string | null;
-      organizationId?: string | null;
-      isSuperAdmin?: boolean;
-    }
-  ) {
-    if (!organizationId) return null;
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN;");
+  static async create(member: TeamMemberInput, organizationId?: string | null) {
+    const id = `u${Date.now()}`;
 
-      let checkQuery = "SELECT id, host_id FROM meetings WHERE id = $1 AND organization_id = $2";
-      const checkParams: any[] = [id, organizationId];
-
-      if (userCtx && !userCtx.isSuperAdmin && (userCtx.roleRank ?? 4) > 1) {
-        checkParams.push(userCtx.id);
-        checkQuery += " AND host_id = $3";
-      }
-      checkQuery += ";";
-
-      const { rows: checkRows } = await client.query(checkQuery, checkParams);
-      if (!checkRows[0]) {
-        await client.query("ROLLBACK;");
-        return null;
-      }
-
-      const existing = await MeetingService.getById(id, organizationId);
-
-      await client.query(
-        "DELETE FROM meetings WHERE id = $1 AND organization_id = $2;",
-        [id, organizationId],
-      );
-
-      await client.query("COMMIT;");
-      return existing;
-    } catch (error) {
-      await client.query("ROLLBACK;");
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
-  static async getMeetingMessages(meetingId: string, organizationId?: string | null) {
-    let query = "SELECT * FROM meeting_messages WHERE meeting_id = $1";
-    const params: any[] = [meetingId];
-    if (organizationId) {
-      query += " AND (organization_id = $2 OR organization_id IS NULL)";
-      params.push(organizationId);
-    }
-    query += " ORDER BY created_at ASC;";
-
-    const { rows } = await db.query(query, params);
-    return rows.map((r) => ({
-      id: r.id,
-      meetingId: r.meeting_id,
-      senderId: r.sender_id,
-      senderName: r.sender_name,
-      senderAvatarColor: r.sender_avatar_color || "#D96B43",
-      senderInitials: r.sender_initials || "ME",
-      text: r.text,
-      timestamp: new Date(r.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-      createdAt: r.created_at,
-    }));
-  }
-
-  static async createMeetingMessage(
-    meetingId: string,
-    data: { text: string; senderName?: string; senderAvatarColor?: string; senderInitials?: string },
-    organizationId?: string | null,
-    user?: any
-  ) {
-    const id = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const senderId = user?.id || "guest";
-    const senderName = user?.name || data.senderName || "Attendee";
-    const senderAvatarColor = user?.avatarColor || data.senderAvatarColor || "#D96B43";
-    const senderInitials = user?.initials || data.senderInitials || senderName.slice(0, 2).toUpperCase();
+    // Resolve Member Role ID
+    const roleName =
+      member.role.toLowerCase() === "admin" ? "Admin" : "Teammates";
+    const roleRes = await db.query("SELECT id FROM roles WHERE name = $1;", [
+      roleName,
+    ]);
+    const roleId = roleRes.rows[0]?.id;
 
     const { rows } = await db.query(
-      `INSERT INTO meeting_messages (id, meeting_id, sender_id, sender_name, sender_avatar_color, sender_initials, text, created_at, organization_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8)
+      `INSERT INTO users (id, name, role, email, avatar_color, initials, role_id, status, organization_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'ACTIVE', $8)
        RETURNING *;`,
       [
         id,
-        meetingId,
-        senderId,
-        senderName,
-        senderAvatarColor,
-        senderInitials,
-        data.text,
+        member.name,
+        member.role,
+        member.email.toLowerCase().trim(),
+        member.avatarColor,
+        member.initials,
+        roleId,
         organizationId || null,
-      ]
+      ],
     );
-
     const r = rows[0];
     return {
       id: r.id,
-      meetingId: r.meeting_id,
-      senderId: r.sender_id,
-      senderName: r.sender_name,
-      senderAvatarColor: r.sender_avatar_color,
-      senderInitials: r.sender_initials,
-      text: r.text,
-      timestamp: new Date(r.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-      createdAt: r.created_at,
+      name: r.name,
+      role: r.role,
+      email: r.email,
+      avatarColor: r.avatar_color,
+      initials: r.initials,
+      roleId: r.role_id,
+      status: r.status,
     };
+  }
+
+  static async resolveValidManagerId(
+    managerId: string | null | undefined,
+    organizationId: string | null | undefined,
+    excludeUserId?: string,
+  ): Promise<string | null> {
+    if (!managerId || managerId === "none") {
+      return null;
+    }
+
+    if (excludeUserId && managerId === excludeUserId) {
+      const error = new Error("A user cannot be their own manager.") as any;
+      error.status = 400;
+      throw error;
+    }
+
+    const { rows } = await db.query(
+      `SELECT u.id
+       FROM users u
+       JOIN roles r ON u.role_id = r.id
+       WHERE u.id = $1
+         AND u.organization_id = $2
+         AND u.status = 'ACTIVE'
+         AND u.is_super_admin = false
+         AND r.name IN ('Manager', 'Admin')
+       LIMIT 1;`,
+      [managerId, organizationId || null],
+    );
+
+    if (!rows[0]) {
+      const error = new Error(
+        "Selected manager must be an active Manager or Admin in your organization.",
+      ) as any;
+      error.status = 400;
+      throw error;
+    }
+
+    return rows[0].id;
+  }
+
+  /**
+   * Invites a new team member. Creates a user as PENDING_INVITATION,
+   * generates a secure invitation token, hashes it, and emails the onboarding link.
+   */
+  static async invite(
+    member: {
+      name: string;
+      email: string;
+      roleId: string;
+      role?: string;
+      departmentId?: string;
+      projectId?: string;
+      managerId?: string | null;
+    },
+    organizationId?: string | null,
+  ) {
+    const emailLower = member.email.toLowerCase().trim();
+
+    const existing = await db.query("SELECT id FROM users WHERE email = $1;", [
+      emailLower,
+    ]);
+
+    if (existing.rows[0]) {
+      const error = new Error(
+        "A user with this email address is already registered.",
+      ) as any;
+      error.status = 400;
+      throw error;
+    }
+
+    const roleId = member.roleId;
+
+    const roleRes = await db.query("SELECT name FROM roles WHERE id = $1;", [
+      roleId,
+    ]);
+
+    const roleName = roleRes.rows[0]?.name;
+
+    if (!roleName) {
+      const error = new Error("Invalid role ID.") as any;
+      error.status = 400;
+      throw error;
+    }
+
+    const departmentId =
+      member.departmentId && member.departmentId !== "none"
+        ? member.departmentId
+        : null;
+
+    const managerId = await this.resolveValidManagerId(
+      member.managerId,
+      organizationId,
+    );
+
+    // Generate random avatar color and initials
+    const colors = [
+      "var(--terracotta)",
+      "var(--mustard)",
+      "var(--sage)",
+      "var(--plum)",
+      "var(--ink)",
+      "#3b82f6",
+    ];
+    const avatarColor = colors[Math.floor(Math.random() * colors.length)];
+    const initials = member.name
+      .split(" ")
+      .map((n) => n[0])
+      .join("")
+      .toUpperCase()
+      .slice(0, 2);
+
+    const userId = `u${Date.now()}`;
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN;");
+
+      // Create pending user
+      const userRes = await client.query(
+        `INSERT INTO users (id, name, role, email, avatar_color, initials, role_id, department_id, manager_id, status, organization_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING_INVITATION', $10)
+         RETURNING *;`,
+        [
+          userId,
+          member.name,
+          member.role ?? roleName,
+          emailLower,
+          avatarColor,
+          initials,
+          roleId,
+          departmentId,
+          managerId,
+          organizationId || null,
+        ],
+      );
+      const user = userRes.rows[0];
+
+      // Generate secure random token
+      const rawToken = crypto.randomBytes(32).toString("hex");
+      const tokenHash = hashToken(rawToken);
+
+      // Expiry is 24 hours from now
+      const expiresAt = new Date();
+      expiresAt.setHours(expiresAt.getHours() + 24);
+
+      // Save invitation details in DB
+      await client.query(
+        `INSERT INTO user_invitations (user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3);`,
+        [userId, tokenHash, expiresAt],
+      );
+
+      if (member.projectId) {
+        await client.query(
+          `INSERT INTO project_members (project_id, member_id)
+           VALUES ($1, $2)
+           ON CONFLICT DO NOTHING;`,
+          [member.projectId, userId],
+        );
+      }
+
+      await client.query("COMMIT;");
+
+      // Send invitation link
+      const invitationUrl = `${config.FRONTEND_URL}/setup-password?token=${rawToken}`;
+      try {
+        await emailService.sendInvitationEmail(emailLower, invitationUrl);
+      } catch (emailError) {
+        console.error(
+          "⚠️ Failed to send invitation email, but user was created:",
+          emailError,
+        );
+        console.log(
+          `\n✉️  [Onboarding Fallback Link] Invitation Link for ${emailLower}:`,
+        );
+        console.log(`\n${invitationUrl}\n`);
+      }
+
+      return {
+        id: user.id,
+        name: user.name,
+        role: user.role,
+        email: user.email,
+        avatarColor: user.avatar_color,
+        initials: user.initials,
+        roleId: user.role_id,
+        departmentId: user.department_id,
+        managerId: user.manager_id || null,
+        status: user.status,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK;");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  static async updateRole(
+    id: string,
+    role: string,
+    organizationId?: string | null,
+    userCtx?: { id: string; is_super_admin?: boolean; role_rank?: number },
+  ) {
+    if (!organizationId && !userCtx?.is_super_admin) return null;
+
+    // 1. Self-editing check: non-super-admin users cannot edit their own role
+    if (userCtx && !userCtx.is_super_admin && userCtx.id === id) {
+      const error: any = new Error(
+        "You cannot edit your own role or position.",
+      );
+      error.status = 403;
+      throw error;
+    }
+
+    // 2. Fetch target user's current role rank
+    const targetUserRes = await db.query(
+      `SELECT u.id, u.name, r.rank as role_rank FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = $1 AND u.organization_id = $2 AND u.status = 'ACTIVE';`,
+      [id, organizationId],
+    );
+    const targetUser = targetUserRes.rows[0];
+    if (!targetUser) return null;
+
+    if (userCtx && !userCtx.is_super_admin) {
+      const requesterRank = userCtx.role_rank ?? 4;
+      const targetRank = targetUser.role_rank ?? 4;
+      if (targetRank <= requesterRank) {
+        const error: any = new Error(
+          "You can only edit roles for team members below you in the hierarchy.",
+        );
+        error.status = 403;
+        throw error;
+      }
+    }
+
+    // 3. Resolve target role & ensure requester cannot assign a role with rank equal/higher than theirs
+    const roleRes = await db.query(
+      "SELECT id, name, rank FROM roles WHERE LOWER(name) = LOWER($1);",
+      [role.trim()],
+    );
+    const matchedRole = roleRes.rows[0];
+    if (!matchedRole) {
+      throw new Error(`Role '${role}' not found.`);
+    }
+
+    if (userCtx && !userCtx.is_super_admin) {
+      const requesterRank = userCtx.role_rank ?? 4;
+      if (matchedRole.rank <= requesterRank) {
+        const error: any = new Error(
+          "You cannot assign a role with rank equal to or higher than your own.",
+        );
+        error.status = 403;
+        throw error;
+      }
+    }
+
+    const roleId = matchedRole.id;
+    const roleName = matchedRole.name;
+
+    const { rows } = await db.query(
+      "UPDATE users SET role = $1, role_id = $2, updated_at = NOW() WHERE id = $3 AND organization_id = $4 AND status = 'ACTIVE' RETURNING *;",
+      [roleName, roleId, id, organizationId],
+    );
+    if (!rows[0]) return null;
+    const r = rows[0];
+    return {
+      id: r.id,
+      name: r.name,
+      role: r.role,
+      email: r.email,
+      avatarColor: r.avatar_color,
+      initials: r.initials,
+      roleId: r.role_id,
+      status: r.status,
+    };
+  }
+
+  static async updatePosition(
+    id: string,
+    designation: string,
+    organizationId?: string | null,
+    userCtx?: { id: string; is_super_admin?: boolean; role_rank?: number },
+  ) {
+    // 1. Self-editing check: non-super-admin users cannot edit their own position
+    if (userCtx && !userCtx.is_super_admin && userCtx.id === id) {
+      const error: any = new Error(
+        "You cannot edit your own role or position.",
+      );
+      error.status = 403;
+      throw error;
+    }
+
+    // 2. Fetch target user's current role rank
+    const targetUserRes = await db.query(
+      `SELECT u.id, u.name, r.rank as role_rank FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = $1 AND u.organization_id = $2 AND u.status = 'ACTIVE';`,
+      [id, organizationId],
+    );
+    const targetUser = targetUserRes.rows[0];
+    if (!targetUser) return null;
+
+    if (userCtx && !userCtx.is_super_admin) {
+      const requesterRank = userCtx.role_rank ?? 4;
+      const targetRank = targetUser.role_rank ?? 4;
+      if (targetRank <= requesterRank) {
+        const error: any = new Error(
+          "You can only edit positions for team members below you in the hierarchy.",
+        );
+        error.status = 403;
+        throw error;
+      }
+    }
+
+    let queryStr =
+      "UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2 AND status = 'ACTIVE'";
+    const params: any[] = [designation.trim(), id];
+    if (organizationId && !userCtx?.is_super_admin) {
+      queryStr += " AND organization_id = $3";
+      params.push(organizationId);
+    }
+    queryStr += " RETURNING *;";
+
+    const { rows } = await db.query(queryStr, params);
+    if (!rows[0]) return null;
+    const r = rows[0];
+    return {
+      id: r.id,
+      name: r.name,
+      role: r.role,
+      designation: r.role,
+      email: r.email,
+      avatarColor: r.avatar_color,
+      initials: r.initials,
+      roleId: r.role_id,
+      status: r.status,
+    };
+  }
+
+  static async updateDepartment(
+    id: string,
+    departmentId: string | null,
+    organizationId?: string | null,
+    userCtx?: { id: string; is_super_admin?: boolean; role_rank?: number },
+  ) {
+    let queryStr =
+      "UPDATE users SET department_id = $1, updated_at = NOW() WHERE id = $2 AND status = 'ACTIVE'";
+    const params: any[] = [departmentId, id];
+    if (organizationId && !userCtx?.is_super_admin) {
+      queryStr += " AND organization_id = $3";
+      params.push(organizationId);
+    }
+    queryStr += " RETURNING *;";
+
+    const { rows } = await db.query(queryStr, params);
+    if (!rows[0]) return null;
+    return this.getById(id, organizationId, userCtx as any);
+  }
+
+  static async updateManager(
+    id: string,
+    managerId: string | null,
+    organizationId?: string | null,
+    userCtx?: { id: string; is_super_admin?: boolean; role_rank?: number },
+  ) {
+    if (!organizationId && !userCtx?.is_super_admin) {
+      return null;
+    }
+
+    const resolvedManagerId = await this.resolveValidManagerId(
+      managerId,
+      organizationId,
+      id,
+    );
+
+    let queryStr =
+      "UPDATE users SET manager_id = $1, updated_at = NOW() WHERE id = $2";
+    const params: any[] = [resolvedManagerId, id];
+    if (organizationId && !userCtx?.is_super_admin) {
+      queryStr += " AND organization_id = $3";
+      params.push(organizationId);
+    }
+    queryStr += " RETURNING id;";
+
+    const { rows } = await db.query(queryStr, params);
+    if (!rows[0]) return null;
+    return this.getById(id, organizationId, userCtx as any);
+  }
+
+  static async delete(id: string, organizationId: string | null, actorId: string) {
+    if (!organizationId) {
+      const error: any = new Error("Organization context is required.");
+      error.status = 403;
+      throw error;
+    }
+    if (actorId === id) {
+      const error: any = new Error("You cannot remove your own account.");
+      error.status = 403;
+      throw error;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const requester = await client.query(
+        `SELECT u.role_id, u.is_super_admin, u.status, u.department_id, r.name AS role_name, r.rank AS role_rank
+         FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1 AND u.organization_id = $2 FOR UPDATE OF u`,
+        [actorId, organizationId],
+      );
+      const requesterRow = requester.rows[0];
+      const requesterRoleName = requesterRow?.role_name?.toLowerCase();
+      const isOwnerOrManager =
+        requesterRow &&
+        !requesterRow.is_super_admin &&
+        requesterRow.status === "ACTIVE" &&
+        (requesterRoleName === "admin" || requesterRoleName === "manager");
+
+      if (!isOwnerOrManager) {
+        const error: any = new Error("Only an organization Owner (Admin) or Manager can remove employees.");
+        error.status = 403;
+        throw error;
+      }
+
+      const targetResult = await client.query(
+        `SELECT u.id, u.name, u.email, u.status, u.is_super_admin, u.department_id, u.removed_at, r.name AS role_name, r.rank AS role_rank
+         FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1 AND u.organization_id = $2 FOR UPDATE OF u`,
+        [id, organizationId],
+      );
+      const target = targetResult.rows[0];
+      if (!target) {
+        const error: any = new Error("Employee not found in this organization.");
+        error.status = 404;
+        throw error;
+      }
+      if (
+        target.is_super_admin ||
+        target.role_name?.toLowerCase() === "admin"
+      ) {
+        const error: any = new Error(
+          "Organization Admin and platform Super Admin accounts cannot be removed here.",
+        );
+        error.status = 403;
+        throw error;
+      }
+      if (requesterRoleName === "manager") {
+        if (
+          !requesterRow.department_id ||
+          !target.department_id ||
+          requesterRow.department_id !== target.department_id
+        ) {
+          const error: any = new Error(
+            "Managers can only remove employees in their own department.",
+          );
+          error.status = 403;
+          throw error;
+        }
+        if ((target.role_rank ?? 4) <= (requesterRow.role_rank ?? 2)) {
+          const error: any = new Error(
+            "Managers can only remove team members below them in the hierarchy.",
+          );
+          error.status = 403;
+          throw error;
+        }
+      }
+      if (target.status === "INACTIVE") {
+        if (target.removed_at) {
+          await client.query(
+            "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+            [id],
+          );
+          await client.query("COMMIT");
+          return {
+            id: target.id,
+            name: target.name,
+            status: "INACTIVE",
+            alreadyRemoved: true,
+          };
+        }
+      }
+
+      const removed =
+        target.status === "INACTIVE"
+          ? await client.query(
+              `UPDATE users SET removed_at = NOW(), removed_by = $1, updated_at = NOW()
+               WHERE id = $2 AND organization_id = $3 AND status = 'INACTIVE' AND removed_at IS NULL
+               RETURNING id, name, email, status, removed_at, removed_by`,
+              [actorId, id, organizationId],
+            )
+          : await client.query(
+              `UPDATE users SET status = 'INACTIVE', removed_at = NOW(), removed_by = $1, updated_at = NOW()
+               WHERE id = $2 AND organization_id = $3 AND status <> 'INACTIVE'
+               RETURNING id, name, email, status, removed_at, removed_by`,
+              [actorId, id, organizationId],
+            );
+      if (!removed.rows[0]) {
+        const error: any = new Error("Employee is not active or was already removed.");
+        error.status = 409;
+        throw error;
+      }
+      await client.query(
+        "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+        [id],
+      );
+      const activityId = `act-${Date.now()}-${crypto.randomUUID()}`;
+      await client.query(
+        "INSERT INTO activity_items (id, actor_id, action, target, timestamp) VALUES ($1, $2, $3, $4, $5)",
+        [activityId, actorId, "removed employee", `${target.name} (${target.id})`, new Date().toISOString()],
+      );
+      await client.query("COMMIT");
+      return { ...removed.rows[0], alreadyRemoved: false };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  static async getRoles() {
+    const { rows } = await db.query(
+      "SELECT id, name FROM roles ORDER BY name;",
+    );
+    return rows;
+  }
+
+  static async getDepartments(userCtx?: {
+    id: string;
+    roleName: string;
+    roleRank: number;
+    departmentId: string | null;
+    organizationId?: string | null;
+    isSuperAdmin?: boolean;
+  }) {
+    if (userCtx && userCtx.roleRank >= 3) {
+      const { rows } = await db.query(
+        "SELECT id, name FROM departments WHERE id = $1 ORDER BY name;",
+        [userCtx.departmentId || null],
+      );
+      return rows;
+    }
+    const { rows } = await db.query(
+      "SELECT id, name FROM departments ORDER BY name;",
+    );
+    return rows;
   }
 }
