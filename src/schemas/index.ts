@@ -33,9 +33,11 @@ const taskStatusEnum = z.enum([
   "todo",
   "in_progress",
   "testing",
+  "pending",
+  "audited",
   "done",
 ]);
-const priorityEnum = z.enum(["low", "medium", "high", "urgent"]);
+const priorityEnum = z.enum(["low", "medium", "high", "urgent", "critical"]);
 
 // Project schemas
 export const createProjectSchema = z.object({
