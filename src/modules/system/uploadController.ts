@@ -4,6 +4,8 @@ import path from "path";
 import fs from "fs";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import { uploadToR2, r2Client } from "../../services/storageService.js";
+import { db } from "../../db/index.js";
+import { monitoringScopeSql } from "../../utils/accessPolicy.js";
 
 const storage = multer.memoryStorage();
 
@@ -70,10 +72,56 @@ export class UploadController {
       }
 
       const isDownload = req.query.download === "true";
-      const filename = path.basename(key);
 
-      // Check if file exists locally in uploads/
-      const localPath = path.resolve(process.cwd(), key.startsWith("uploads/") ? key : `uploads/${key}`);
+      // Only "<folder>/<safe-file-name>" keys inside the known upload folders are
+      // accepted. This blocks path traversal (e.g. "../.env") and arbitrary bucket reads.
+      const normalizedKey = String(key).replace(/^uploads\//, "");
+      const match = /^(attachments|avatars|screenshots)\/([A-Za-z0-9._-]+)$/.exec(normalizedKey);
+      if (!match || match[2].startsWith(".")) {
+        res.status(404).json({ error: { message: "File not found.", status: 404 } });
+        return;
+      }
+      const [, folder, filename] = match;
+
+      // Screenshots are monitoring data: only viewers authorized for the captured employee.
+      if (folder === "screenshots") {
+        if (!req.user) {
+          res.status(401).json({ error: { message: "Unauthorized", status: 401 } });
+          return;
+        }
+        const params: unknown[] = [`/${normalizedKey}`];
+        const scope = monitoringScopeSql(
+          {
+            id: req.user.id,
+            organization_id: req.user.organization_id,
+            role_rank: req.user.role_rank,
+            role_name: req.user.role_name,
+            is_super_admin: req.user.is_super_admin,
+            permissions: req.user.permissions,
+          },
+          params,
+          "sl.user_id",
+        );
+        const { rows } = await db.query(
+          `SELECT 1 FROM screen_logs sl
+           WHERE (sl.screenshot_path = '/uploads' || $1 OR right(sl.screenshot_path, length($1)) = $1)
+             AND ${scope}
+           LIMIT 1;`,
+          params,
+        );
+        if (!rows.length) {
+          res.status(404).json({ error: { message: "File not found.", status: 404 } });
+          return;
+        }
+      }
+
+      const uploadsRoot = path.resolve(process.cwd(), "uploads");
+      const localPath = path.resolve(uploadsRoot, folder, filename);
+      if (!localPath.startsWith(uploadsRoot + path.sep)) {
+        res.status(404).json({ error: { message: "File not found.", status: 404 } });
+        return;
+      }
+      const r2Key = `${folder}/${filename}`;
       if (fs.existsSync(localPath)) {
         if (isDownload) {
           res.download(localPath, filename);
@@ -87,7 +135,7 @@ export class UploadController {
       try {
         const command = new GetObjectCommand({
           Bucket: bucketName,
-          Key: key,
+          Key: r2Key,
         });
 
         const r2Response = await r2Client.send(command);

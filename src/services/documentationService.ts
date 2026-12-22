@@ -622,6 +622,29 @@ export class DocumentationService {
       throw new Error("Only managers or administrators can review reports");
     }
 
+    // Reviewers must outrank the author: nobody below Admin may approve their own
+    // report or a report of a peer or superior.
+    const authorRes = await db.query(
+      `SELECT r.user_id, COALESCE(ro.rank, 4) AS author_rank
+       FROM work_reports r
+       LEFT JOIN users u ON u.id = r.user_id
+       LEFT JOIN roles ro ON ro.id = u.role_id
+       WHERE r.id = $1 ${organizationId ? "AND r.organization_id = $2" : ""};`,
+      organizationId ? [id, organizationId] : [id],
+    );
+    const author = authorRes.rows[0];
+    if (!author) return null;
+    const reviewerRank = Number(user.role_rank ?? user.roleRank ?? 4);
+    const isOrgAdmin = !!(user.is_super_admin || user.isSuperAdmin) || reviewerRank <= 1;
+    if (!isOrgAdmin) {
+      if (author.user_id === user.id) {
+        throw Object.assign(new Error("You cannot review your own report"), { status: 403 });
+      }
+      if (Number(author.author_rank) <= reviewerRank) {
+        throw Object.assign(new Error("You can only review reports of team members below your role"), { status: 403 });
+      }
+    }
+
     const newStatus = action === "approve" ? "approved" : "changes_requested";
     const managerReview = {
       status: newStatus,

@@ -80,6 +80,24 @@ export class DiscussionService {
     return discussion;
   }
 
+  /**
+   * True when the discussion belongs to the caller's organization. Platform super
+   * admins without an organization may access any discussion.
+   */
+  static async isAccessible(
+    discussionId: string,
+    organizationId: string | null | undefined,
+    isSuperAdmin = false,
+  ): Promise<boolean> {
+    if (!/^[0-9a-f-]{8,64}$/i.test(String(discussionId))) return false;
+    if (isSuperAdmin && !organizationId) return true;
+    const { rows } = await db.query(
+      `SELECT 1 FROM project_discussions WHERE id::text = $1 AND organization_id::text = $2 LIMIT 1;`,
+      [discussionId, organizationId ?? ""],
+    );
+    return rows.length > 0;
+  }
+
   static async getReplies(discussionId: string) {
     const { rows } = await db.query(
       `SELECT r.id, r.discussion_id AS "discussionId", r.user_id AS "userId",

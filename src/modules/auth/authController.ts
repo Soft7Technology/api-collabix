@@ -386,6 +386,28 @@ export class AuthController {
         .toUpperCase()
         .slice(0, 2);
 
+      // Changing the sign-in email requires the current password, otherwise a
+      // hijacked session could redirect password resets and take over the account.
+      const normalizedEmail = String(email).toLowerCase().trim();
+      const { rows: selfRows } = await db.query(
+        "SELECT email, password_hash FROM users WHERE id = $1;",
+        [req.user.id],
+      );
+      const self = selfRows[0];
+      if (self && normalizedEmail !== String(self.email || "").toLowerCase().trim()) {
+        const currentPassword = req.body?.currentPassword;
+        const ok =
+          typeof currentPassword === "string" &&
+          !!self.password_hash &&
+          (await comparePassword(currentPassword, self.password_hash));
+        if (!ok) {
+          res.status(403).json({
+            error: { message: "Enter your current password to change your email.", status: 403 },
+          });
+          return;
+        }
+      }
+
       // Check if email is already taken by another user
       const { rows: existing } = await db.query(
         "SELECT id FROM users WHERE email = $1 AND id != $2;",
@@ -454,6 +476,14 @@ export class AuthController {
       await db.query(
         "UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2;",
         [newHash, req.user.id],
+      );
+
+      // Sign out every other session: a stolen session must not survive a password change.
+      const currentRefresh = req.cookies?.refresh_token;
+      await db.query(
+        `UPDATE refresh_tokens SET revoked_at = NOW()
+         WHERE user_id = $1 AND revoked_at IS NULL AND token_hash <> $2;`,
+        [req.user.id, currentRefresh ? hashToken(currentRefresh) : ""],
       );
 
       res.json({ message: "Password updated successfully." });
