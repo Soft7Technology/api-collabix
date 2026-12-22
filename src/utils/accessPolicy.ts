@@ -56,10 +56,8 @@ function reportingChainSql(viewerIdx: number, orgIdx: number): string {
  * may see. Parameters are appended to `params`.
  *
  * - Admin / super admin: everyone in the viewer's organization.
- * - Manager / Team leader / Hr (rank 2-3): themselves, plus employees with a
- *   strictly lower authority (higher rank number) who either share a project
- *   with them or are in their reporting chain. Peers and superiors are never
- *   visible.
+ * - Manager / Team leader / Hr (rank 2-3): themselves, plus anyone who shares
+ *   a project with them (any rank) or is in their reporting chain.
  * - Teammates: only themselves.
  *
  * The caller is still responsible for the organization filter on the target
@@ -88,17 +86,13 @@ export function monitoringScopeSql(
 
   params.push(viewer.organization_id ?? null);
   const orgIdx = params.length;
-  params.push(rank);
-  const rankIdx = params.length;
 
   return `(
     ${userIdColumn} = $${viewerIdx}
     OR ${userIdColumn} IN (
       SELECT tu.id
       FROM users tu
-      JOIN roles tr ON tr.id = tu.role_id
       WHERE tu.organization_id = $${orgIdx}
-        AND tr.rank > $${rankIdx}
         AND (
           tu.id IN (
             SELECT pm2.member_id FROM project_members pm2
@@ -116,12 +110,8 @@ export function monitoringScopeSql(
  * Returns a SQL condition restricting support tickets (aliased `ticketAlias`)
  * to those the viewer may see. Always pins tickets to the viewer's organization.
  *
- * - Admin / super admin: every ticket of the organization.
- * - Manager (rank 2): their own tickets and tickets opened by their reporting chain.
- * - Everyone else: only tickets they opened.
- *
- * Legacy tickets without a recorded owner (user_id IS NULL) are visible to
- * organization admins only.
+ * Business rule: every member of a workspace sees all of its tickets.
+ * Other organizations' tickets are never visible.
  */
 export function ticketScopeSql(
   viewer: PolicyViewer,
@@ -129,22 +119,5 @@ export function ticketScopeSql(
   ticketAlias = "t",
 ): string {
   params.push(viewer.organization_id ?? null);
-  const orgIdx = params.length;
-  const orgCondition = `${ticketAlias}.organization_id = $${orgIdx}`;
-
-  if (isOrgAdmin(viewer)) {
-    return orgCondition;
-  }
-
-  params.push(viewer.id);
-  const viewerIdx = params.length;
-
-  if (viewerRank(viewer) === 2) {
-    return `(${orgCondition} AND (
-      ${ticketAlias}.user_id = $${viewerIdx}
-      OR ${ticketAlias}.user_id IN ${reportingChainSql(viewerIdx, orgIdx)}
-    ))`;
-  }
-
-  return `(${orgCondition} AND ${ticketAlias}.user_id = $${viewerIdx})`;
+  return `${ticketAlias}.organization_id = $${params.length}`;
 }

@@ -163,35 +163,24 @@ describe("privacy and timer integration", { skip: !isLocalDb && "TEST_DATABASE_U
       emp2Ticket = b.body.id;
     });
 
-    test("employees list only their own tickets", async () => {
-      const r = await api(U.emp2, "GET", "/api/support/tickets");
-      assert.equal(r.status, 200);
-      const ids = r.body.map((t: any) => t.id);
-      assert.ok(ids.includes(emp2Ticket));
-      assert.ok(!ids.includes(emp1Ticket), "emp2 must not see emp1's ticket");
+    test("everyone in the workspace sees all of its tickets", async () => {
+      for (const viewer of [U.emp2, U.lead, U.manager, U.admin]) {
+        const r = await api(viewer, "GET", "/api/support/tickets");
+        assert.equal(r.status, 200);
+        const ids = r.body.map((t: any) => t.id);
+        assert.ok(ids.includes(emp1Ticket) && ids.includes(emp2Ticket));
+      }
+      assert.equal((await api(U.emp2, "GET", `/api/support/tickets/${emp1Ticket}/replies`)).status, 200);
     });
 
-    test("direct access to another user's ticket by ID is denied", async () => {
-      assert.equal((await api(U.emp2, "GET", `/api/support/tickets/${emp1Ticket}/replies`)).status, 404);
-      assert.equal(
-        (await api(U.emp2, "POST", `/api/support/tickets/${emp1Ticket}/replies`, { message: "hi" })).status,
-        404,
-      );
-      assert.equal((await api(U.lead, "GET", `/api/support/tickets/${emp1Ticket}/replies`)).status, 404);
-    });
-
-    test("manager sees reporting-chain tickets only", async () => {
-      const ids = (await api(U.manager, "GET", "/api/support/tickets")).body.map((t: any) => t.id);
-      assert.ok(ids.includes(emp1Ticket), "emp1 reports to the manager");
-      assert.ok(!ids.includes(emp2Ticket), "emp2 does not report to the manager");
-    });
-
-    test("org admin sees all org tickets; other orgs see none", async () => {
-      const ids = (await api(U.admin, "GET", "/api/support/tickets")).body.map((t: any) => t.id);
-      assert.ok(ids.includes(emp1Ticket) && ids.includes(emp2Ticket));
+    test("other organizations never see the tickets", async () => {
       const other = (await api(U.otherAdmin, "GET", "/api/support/tickets")).body.map((t: any) => t.id);
       assert.ok(!other.includes(emp1Ticket) && !other.includes(emp2Ticket));
       assert.equal((await api(U.otherAdmin, "GET", `/api/support/tickets/${emp1Ticket}/replies`)).status, 404);
+      assert.equal(
+        (await api(U.otherAdmin, "POST", `/api/support/tickets/${emp1Ticket}/replies`, { message: "hi" })).status,
+        404,
+      );
     });
 
     test("owner can read the thread; only admins escalate", async () => {
@@ -238,22 +227,32 @@ describe("privacy and timer integration", { skip: !isLocalDb && "TEST_DATABASE_U
     });
 
     const ids = (rows: any[]) => rows.map((r) => r.id);
+    // IDs of rows whose capture image the viewer actually received.
+    const imageIds = (rows: any[]) => rows.filter((r) => r.screenshot_path && !r.image_restricted).map((r) => r.id);
 
-    test("teammates cannot list another employee's captures", async () => {
+    test("teammates see another employee's work-time rows but never the capture image", async () => {
       const r = await api(U.emp2, "GET", `/api/monitoring/screenshots?userId=${U.emp1}`);
       assert.equal(r.status, 200);
-      assert.equal(r.body.length, 0);
+      const row = r.body.find((x: any) => x.id === emp1ShotId);
+      assert.ok(row, "work-time rows are visible org-wide");
+      assert.equal(row.screenshot_path, null);
+      assert.equal(row.image_restricted, true);
+      assert.equal(typeof row.duration_seconds, "number");
+      const imagesOnly = await api(U.emp2, "GET", `/api/monitoring/screenshots?userId=${U.emp1}&imagesOnly=true`);
+      assert.equal(imagesOnly.body.length, 0);
+      const own = await api(U.emp1, "GET", `/api/monitoring/screenshots?userId=${U.emp1}`);
+      assert.ok(imageIds(own.body).includes(emp1ShotId), "employees see their own captures");
     });
 
-    test("team leader sees lower-ranked project members but not superiors", async () => {
-      const all = ids((await api(U.lead, "GET", "/api/monitoring/screenshots")).body);
-      assert.ok(all.includes(emp1ShotId));
-      assert.ok(!all.includes(adminShotId), "a team leader must not see the admin's captures");
+    test("team leader sees captures of everyone sharing a project, including superiors", async () => {
+      const rows = (await api(U.lead, "GET", "/api/monitoring/screenshots")).body;
+      assert.ok(imageIds(rows).includes(emp1ShotId));
+      assert.ok(imageIds(rows).includes(adminShotId), "the admin shares a project with the team leader");
     });
 
     test("manager sees reporting chain; admin sees everyone in the org only", async () => {
-      assert.ok(ids((await api(U.manager, "GET", "/api/monitoring/screenshots")).body).includes(emp1ShotId));
-      const adminView = ids((await api(U.admin, "GET", "/api/monitoring/screenshots")).body);
+      assert.ok(imageIds((await api(U.manager, "GET", "/api/monitoring/screenshots")).body).includes(emp1ShotId));
+      const adminView = imageIds((await api(U.admin, "GET", "/api/monitoring/screenshots")).body);
       assert.ok(adminView.includes(emp1ShotId) && adminView.includes(adminShotId));
       assert.equal((await api(U.otherAdmin, "GET", `/api/monitoring/screenshots?userId=${U.emp1}`)).body.length, 0);
     });
@@ -297,16 +296,20 @@ describe("privacy and timer integration", { skip: !isLocalDb && "TEST_DATABASE_U
       assert.equal((await api(U.emp1, "POST", "/api/monitoring/session/heartbeat", { session_id: sessionId })).status, 200);
     });
 
-    test("team API hides monitoring metrics of members outside the viewer's scope", async () => {
+    test("team API shows work time org-wide but flags screen captures outside the viewer's scope", async () => {
       const team = (await api(U.emp2, "GET", "/api/team")).body;
       const emp1 = team.find((m: any) => m.id === U.emp1);
       const self = team.find((m: any) => m.id === U.emp2);
       assert.ok(emp1, "project mates remain listed");
-      assert.equal(emp1.todaySeconds, null);
-      assert.equal(emp1.monitoringRestricted, true);
+      assert.equal(typeof emp1.todaySeconds, "number");
+      assert.equal(emp1.screenshotsRestricted, true);
       assert.equal(typeof self.todaySeconds, "number");
+      assert.equal(self.screenshotsRestricted, undefined);
       const leadView = (await api(U.lead, "GET", `/api/team/${U.emp1}`)).body;
       assert.equal(typeof leadView.todaySeconds, "number");
+      assert.equal(leadView.screenshotsRestricted, undefined);
+      const otherOrg = (await api(U.otherAdmin, "GET", "/api/team")).body;
+      assert.ok(!otherOrg.some((m: any) => m.id === U.emp1), "other organizations never see these members");
     });
 
     test("discussions of another organization are not reachable by ID", async () => {
@@ -380,21 +383,18 @@ describe("privacy and timer integration", { skip: !isLocalDb && "TEST_DATABASE_U
       assert.equal((await api(U.admin, "GET", `/api/meetings/${meetingId}/messages`)).status, 200);
     });
 
-    test("work reports cannot be self-approved or approved by peers/juniors", async () => {
+    test("managers and team leaders can review work reports", async () => {
       const report = async (author: string) =>
         (await pool.query(
           `INSERT INTO work_reports (organization_id, user_id, title, period, status)
            VALUES ($1, $2, 'weekly', 'W1', 'submitted') RETURNING id;`,
           [orgA, author],
         )).rows[0].id as string;
-      const leadReport = await report(U.lead);
       const review = (uid: string, rid: string) =>
         api(uid, "POST", `/api/documentation/reports/${rid}/review`, { action: "approve" });
-      assert.equal((await review(U.lead, leadReport)).status, 403, "self-approval");
-      assert.equal((await review(U.manager, leadReport)).status, 200, "manager outranks team leader");
-      const managerReport = await report(U.manager);
-      assert.equal((await review(U.lead, managerReport)).status, 403, "junior approving superior");
-      assert.equal((await review(U.admin, managerReport)).status, 200);
+      assert.equal((await review(U.lead, await report(U.lead))).status, 200, "self-approval allowed");
+      assert.equal((await review(U.lead, await report(U.manager))).status, 200, "reviewing a superior allowed");
+      assert.equal((await review(U.admin, await report(U.manager))).status, 200);
     });
 
     test("changing the sign-in email requires the current password", async () => {
