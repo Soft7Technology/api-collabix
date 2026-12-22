@@ -37,6 +37,10 @@ test("team metrics apply independent inclusive date bounds in Asia/Kolkata and r
     await MemberService.getAll("org", userCtx, { startDate: "2026-01-01" }, "dept");
     await MemberService.getAll("org", userCtx, { endDate: "2026-01-31" }, "dept");
 
+    // getAll also runs a monitoring-scope lookup; keep only the team metric queries.
+    const allCalls = calls.splice(0);
+    calls.push(...allCalls.filter((c) => c.sql.includes("FROM screen_logs sl")));
+    assert.equal(calls.length, 2);
     assert.match(calls[0].sql, /sl\.captured_at >= \(\$2::date::timestamp AT TIME ZONE 'Asia\/Kolkata'\)/);
     assert.doesNotMatch(calls[0].sql, /sl\.captured_at < \(\$\d+::date::timestamp AT TIME ZONE/);
     assert.deepEqual(calls[0].params, ["org", "2026-01-01", "user", "dept"]);

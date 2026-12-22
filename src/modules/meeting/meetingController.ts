@@ -202,10 +202,31 @@ export class MeetingController {
     }
   }
 
+  /**
+   * Meeting chat is only for people who can see the meeting (host, attendees,
+   * org admins), within the caller's organization.
+   */
+  private static async canAccessMeeting(req: Request, meetingId: string): Promise<boolean> {
+    if (!req.user) return false;
+    const meeting = await MeetingService.getById(meetingId, req.user.organization_id || null, {
+      id: req.user.id,
+      roleName: req.user.role_name || "Teammates",
+      roleRank: req.user.role_rank || 4,
+      departmentId: req.user.department_id || null,
+      organizationId: req.user.organization_id || null,
+      isSuperAdmin: req.user.is_super_admin || false,
+    });
+    return !!meeting;
+  }
+
   static async getMessages(req: Request, res: Response, next: NextFunction) {
     try {
       const { id } = req.params;
       const organizationId = req.user?.organization_id || null;
+      if (!(await MeetingController.canAccessMeeting(req, id))) {
+        res.status(404).json({ error: { message: "Meeting not found", status: 404 } });
+        return;
+      }
       const messages = await MeetingService.getMeetingMessages(id, organizationId);
       res.json(messages);
     } catch (error) {
@@ -217,6 +238,10 @@ export class MeetingController {
     try {
       const { id } = req.params;
       const organizationId = req.user?.organization_id || null;
+      if (!(await MeetingController.canAccessMeeting(req, id))) {
+        res.status(404).json({ error: { message: "Meeting not found", status: 404 } });
+        return;
+      }
       const message = await MeetingService.createMeetingMessage(
         id,
         req.body,

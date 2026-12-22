@@ -130,7 +130,7 @@ export class TaskController {
         return;
       }
 
-      const task = await TaskService.update(id, req.body);
+      const task = await TaskService.update(id, req.body, req.user?.organization_id || null);
       if (req.user && task) {
         const action =
           req.body.status && req.body.status !== existingTask.status

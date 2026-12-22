@@ -1011,20 +1011,38 @@ export class SuperService {
     organizationId: string;
     description?: string;
     priority?: string;
+    userId?: string | null;
   }) {
-    const ticketNum = "TICK-" + Math.floor(1000 + Math.random() * 9000);
-    const { rows } = await db.query(
-      `INSERT INTO support_tickets (ticket_number, title, organization_id, description, priority, status)
-       VALUES ($1, $2, $3, $4, $5, 'open')
-       RETURNING id, ticket_number AS "ticketNumber", title, description, status, priority, opened_at AS "openedAt";`,
-      [
-        ticketNum,
-        payload.title.trim(),
-        payload.organizationId,
-        payload.description?.trim() || null,
-        payload.priority || "medium",
-      ],
-    );
+    // ticket_number is UNIQUE. A bare 4-digit random number collides quickly
+    // (birthday problem), which made ticket creation fail intermittently, so
+    // retry on conflict and widen the range after the first attempts.
+    let rows: any[] = [];
+    let ticketNum = "";
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const span = attempt < 2 ? 9000 : 900000;
+      const floor = attempt < 2 ? 1000 : 100000;
+      ticketNum = "TICK-" + Math.floor(floor + Math.random() * span);
+      try {
+        ({ rows } = await db.query(
+          `INSERT INTO support_tickets (ticket_number, title, organization_id, description, priority, status, user_id)
+           VALUES ($1, $2, $3, $4, $5, 'open', $6)
+           RETURNING id, ticket_number AS "ticketNumber", title, description, status, priority, opened_at AS "openedAt",
+                     user_id AS "userId";`,
+          [
+            ticketNum,
+            payload.title.trim(),
+            payload.organizationId,
+            payload.description?.trim() || null,
+            payload.priority || "medium",
+            payload.userId || null,
+          ],
+        ));
+        break;
+      } catch (err: any) {
+        if (err?.code === "23505" && attempt < 5) continue;
+        throw err;
+      }
+    }
 
     await SuperService.logAudit(
       "info",
