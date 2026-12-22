@@ -4,6 +4,7 @@ import { hashToken } from "./authService.js";
 import { emailService } from "./emailService.js";
 import { config } from "../config/index.js";
 import { DateRange, nextDate } from "../utils/dateRange.js";
+import { isOrgAdmin, monitoringScopeSql, type PolicyViewer } from "../utils/accessPolicy.js";
 
 export interface TeamMemberInput {
   name: string;
@@ -14,6 +15,36 @@ export interface TeamMemberInput {
 }
 
 export class MemberService {
+  /**
+   * IDs of the members whose screen captures the requester may view, or null when
+   * unrestricted (org admins and internal calls without a user context).
+   * Work-time metrics are visible to everyone in the organization.
+   */
+  private static async getMonitorableIds(
+    organizationId: string | null | undefined,
+    userCtx?: { id: string; roleName?: string; roleRank?: number; organizationId?: string | null; isSuperAdmin?: boolean },
+  ): Promise<Set<string> | null> {
+    if (!userCtx) return null;
+    const viewer: PolicyViewer = {
+      id: userCtx.id,
+      organization_id: userCtx.organizationId ?? organizationId ?? null,
+      role_rank: userCtx.roleRank,
+      role_name: userCtx.roleName,
+      is_super_admin: userCtx.isSuperAdmin,
+    };
+    if (isOrgAdmin(viewer)) return null;
+    const params: unknown[] = [];
+    const scope = monitoringScopeSql(viewer, params, "u.id");
+    const { rows } = await db.query(`SELECT u.id FROM users u WHERE ${scope};`, params);
+    return new Set(rows.map((r: any) => r.id));
+  }
+
+  /** Flags members whose screen captures the requester may not view (work time stays visible). */
+  private static redactMonitoring<T extends Record<string, any>>(member: T, allowed: Set<string> | null): T {
+    if (!allowed || allowed.has(member.id)) return member;
+    return { ...member, screenshotsRestricted: true };
+  }
+
   private static mapMemberWithMonitoring(r: any, includeOngoing: boolean) {
     const screenshotInterval = Number(r.org_screenshot_interval) || 300;
     const staleWindowMs = Math.max(7 * 60 * 1000, (screenshotInterval + 180) * 1000);
@@ -227,7 +258,8 @@ export class MemberService {
 
     const { rows } = await db.query(queryStr, params);
 
-    return rows.map((r) => this.mapMemberWithMonitoring(r, includeOngoing));
+    const allowed = await MemberService.getMonitorableIds(organizationId, userCtx);
+    return rows.map((r) => MemberService.redactMonitoring(this.mapMemberWithMonitoring(r, includeOngoing), allowed));
   }
 
   static async getById(
@@ -303,7 +335,8 @@ export class MemberService {
 
     const { rows } = await db.query(queryStr, params);
     if (!rows[0]) return null;
-    return this.mapMemberWithMonitoring(rows[0], true);
+    const allowed = await MemberService.getMonitorableIds(organizationId, userCtx);
+    return MemberService.redactMonitoring(this.mapMemberWithMonitoring(rows[0], true), allowed);
   }
 
   static async updateTaskRights(
