@@ -33,9 +33,11 @@ export class AuthController {
     res: Response,
     userId: string,
     rawRefreshToken: string,
+    options?: { rotateCsrf?: boolean },
   ) {
     const isLocalhost = req.hostname === "localhost" || req.hostname === "127.0.0.1";
     const domainValue = isLocalhost ? undefined : (config.COOKIE_DOMAIN || undefined);
+    const shouldRotateCsrf = options?.rotateCsrf ?? true;
 
     // 1. Access Token Cookie
     const accessToken = generateAccessToken({ userId });
@@ -53,7 +55,12 @@ export class AuthController {
     });
 
     // 3. CSRF Token Cookie (non-httpOnly so client can read it)
-    const csrfToken = crypto.randomBytes(32).toString("hex");
+    // Preserve existing token on silent refresh to avoid invalidating concurrent tabs/requests.
+    const existingCsrf = req.cookies?.csrf_token;
+    const csrfToken =
+      !shouldRotateCsrf && typeof existingCsrf === "string" && existingCsrf.length > 0
+        ? existingCsrf
+        : crypto.randomBytes(32).toString("hex");
     res.cookie("csrf_token", csrfToken, {
       httpOnly: false,
       secure: process.env.NODE_ENV === "production",
@@ -62,6 +69,29 @@ export class AuthController {
       domain: domainValue,
       maxAge: REFRESH_COOKIE_MAX_AGE,
     });
+  }
+
+  /**
+   * Helper to clear auth and CSRF cookies across both host-only and configured domain scopes.
+   */
+  public static clearAuthCookies(req: Request, res: Response) {
+    const isLocalhost = req.hostname === "localhost" || req.hostname === "127.0.0.1";
+    const clearOptions = {
+      path: "/",
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax" as const,
+    };
+    const cookieNames = ["access_token", "refresh_token", "csrf_token"];
+
+    for (const name of cookieNames) {
+      res.clearCookie(name, clearOptions);
+      if (!isLocalhost && config.COOKIE_DOMAIN) {
+        res.clearCookie(name, {
+          ...clearOptions,
+          domain: config.COOKIE_DOMAIN,
+        });
+      }
+    }
   }
 
   /**
@@ -193,8 +223,10 @@ export class AuthController {
       const { user, newRawRefreshToken } =
         await AuthService.refreshSession(refreshToken);
 
-      // Set new rotated cookies
-      AuthController.setAuthCookies(req, res, user.id, newRawRefreshToken);
+      // Set new rotated cookies (keep existing CSRF token to prevent concurrent tab/request 403s)
+      AuthController.setAuthCookies(req, res, user.id, newRawRefreshToken, {
+        rotateCsrf: false,
+      });
 
       res.json({
         user: {
@@ -266,10 +298,8 @@ export class AuthController {
         await AuthService.revokeRefreshToken(refreshToken);
       }
 
-      // Clear all authentication and CSRF cookies
-      res.clearCookie("access_token", { path: "/" });
-      res.clearCookie("refresh_token", { path: "/" });
-      res.clearCookie("csrf_token", { path: "/" });
+      // Clear all authentication and CSRF cookies across both host-only and domain scopes
+      AuthController.clearAuthCookies(req, res);
 
       res.json({ message: "Successfully logged out." });
     } catch (error) {
