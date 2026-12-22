@@ -238,22 +238,33 @@ describe("privacy and timer integration", { skip: !isLocalDb && "TEST_DATABASE_U
     });
 
     const ids = (rows: any[]) => rows.map((r) => r.id);
+    // IDs of rows whose capture image the viewer actually received.
+    const imageIds = (rows: any[]) => rows.filter((r) => r.screenshot_path && !r.image_restricted).map((r) => r.id);
 
-    test("teammates cannot list another employee's captures", async () => {
+    test("teammates see another employee's work-time rows but never the capture image", async () => {
       const r = await api(U.emp2, "GET", `/api/monitoring/screenshots?userId=${U.emp1}`);
       assert.equal(r.status, 200);
-      assert.equal(r.body.length, 0);
+      const row = r.body.find((x: any) => x.id === emp1ShotId);
+      assert.ok(row, "work-time rows are visible org-wide");
+      assert.equal(row.screenshot_path, null);
+      assert.equal(row.image_restricted, true);
+      assert.equal(typeof row.duration_seconds, "number");
+      const imagesOnly = await api(U.emp2, "GET", `/api/monitoring/screenshots?userId=${U.emp1}&imagesOnly=true`);
+      assert.equal(imagesOnly.body.length, 0);
+      const own = await api(U.emp1, "GET", `/api/monitoring/screenshots?userId=${U.emp1}`);
+      assert.ok(imageIds(own.body).includes(emp1ShotId), "employees see their own captures");
     });
 
-    test("team leader sees lower-ranked project members but not superiors", async () => {
-      const all = ids((await api(U.lead, "GET", "/api/monitoring/screenshots")).body);
-      assert.ok(all.includes(emp1ShotId));
-      assert.ok(!all.includes(adminShotId), "a team leader must not see the admin's captures");
+    test("team leader sees captures of lower-ranked project members but not superiors", async () => {
+      const rows = (await api(U.lead, "GET", "/api/monitoring/screenshots")).body;
+      assert.ok(imageIds(rows).includes(emp1ShotId));
+      assert.ok(ids(rows).includes(adminShotId), "the admin's work-time row is visible");
+      assert.ok(!imageIds(rows).includes(adminShotId), "a team leader must not see the admin's capture image");
     });
 
     test("manager sees reporting chain; admin sees everyone in the org only", async () => {
-      assert.ok(ids((await api(U.manager, "GET", "/api/monitoring/screenshots")).body).includes(emp1ShotId));
-      const adminView = ids((await api(U.admin, "GET", "/api/monitoring/screenshots")).body);
+      assert.ok(imageIds((await api(U.manager, "GET", "/api/monitoring/screenshots")).body).includes(emp1ShotId));
+      const adminView = imageIds((await api(U.admin, "GET", "/api/monitoring/screenshots")).body);
       assert.ok(adminView.includes(emp1ShotId) && adminView.includes(adminShotId));
       assert.equal((await api(U.otherAdmin, "GET", `/api/monitoring/screenshots?userId=${U.emp1}`)).body.length, 0);
     });
@@ -297,16 +308,20 @@ describe("privacy and timer integration", { skip: !isLocalDb && "TEST_DATABASE_U
       assert.equal((await api(U.emp1, "POST", "/api/monitoring/session/heartbeat", { session_id: sessionId })).status, 200);
     });
 
-    test("team API hides monitoring metrics of members outside the viewer's scope", async () => {
+    test("team API shows work time org-wide but flags screen captures outside the viewer's scope", async () => {
       const team = (await api(U.emp2, "GET", "/api/team")).body;
       const emp1 = team.find((m: any) => m.id === U.emp1);
       const self = team.find((m: any) => m.id === U.emp2);
       assert.ok(emp1, "project mates remain listed");
-      assert.equal(emp1.todaySeconds, null);
-      assert.equal(emp1.monitoringRestricted, true);
+      assert.equal(typeof emp1.todaySeconds, "number");
+      assert.equal(emp1.screenshotsRestricted, true);
       assert.equal(typeof self.todaySeconds, "number");
+      assert.equal(self.screenshotsRestricted, undefined);
       const leadView = (await api(U.lead, "GET", `/api/team/${U.emp1}`)).body;
       assert.equal(typeof leadView.todaySeconds, "number");
+      assert.equal(leadView.screenshotsRestricted, undefined);
+      const otherOrg = (await api(U.otherAdmin, "GET", "/api/team")).body;
+      assert.ok(!otherOrg.some((m: any) => m.id === U.emp1), "other organizations never see these members");
     });
 
     test("discussions of another organization are not reachable by ID", async () => {

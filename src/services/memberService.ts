@@ -16,9 +16,9 @@ export interface TeamMemberInput {
 
 export class MemberService {
   /**
-   * IDs of the members whose monitoring metrics (worked/idle/break time, clock
-   * in/out) the requester may see, or null when unrestricted (org admins and
-   * internal calls without a user context). Same scope as screenshot access.
+   * IDs of the members whose screen captures the requester may view, or null when
+   * unrestricted (org admins and internal calls without a user context).
+   * Work-time metrics are visible to everyone in the organization.
    */
   private static async getMonitorableIds(
     organizationId: string | null | undefined,
@@ -39,21 +39,10 @@ export class MemberService {
     return new Set(rows.map((r: any) => r.id));
   }
 
-  /** Removes monitoring metrics of a member the requester is not authorized to monitor. */
+  /** Flags members whose screen captures the requester may not view (work time stays visible). */
   private static redactMonitoring<T extends Record<string, any>>(member: T, allowed: Set<string> | null): T {
     if (!allowed || allowed.has(member.id)) return member;
-    return {
-      ...member,
-      latestLogStatus: null,
-      todaySeconds: null,
-      todayLunchSeconds: null,
-      todayIdleSeconds: null,
-      clockInTime: null,
-      clockOutTime: null,
-      firstClockIn: null,
-      lastClockOut: null,
-      monitoringRestricted: true,
-    };
+    return { ...member, screenshotsRestricted: true };
   }
 
   private static mapMemberWithMonitoring(r: any, includeOngoing: boolean) {

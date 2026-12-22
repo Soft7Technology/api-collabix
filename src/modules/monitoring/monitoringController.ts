@@ -44,6 +44,8 @@ export const upload = multer({
 type Queryable = Pick<PoolClient, "query"> | typeof db;
 
 const SESSION_MARKERS = "('SESSION_STARTED', 'SESSION_STOPPED', 'LUNCH_START', 'LUNCH_STOP')";
+// Non-image rows (session/lunch markers and deleted captures); safe to show org-wide.
+const MARKER_PATHS_SQL = "('SESSION_STARTED', 'SESSION_STOPPED', 'LUNCH_START', 'LUNCH_STOP', 'DELETED')";
 const IST_TODAY_START = "(date_trunc('day', NOW() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')";
 /** Queued offline captures older than this are kept as images but never booked as work. */
 const MAX_BACKDATE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -257,16 +259,21 @@ export class MonitoringController {
       const { startDate, endDate, userId, limit, imagesOnly } = req.query;
 
       const params: any[] = [orgId];
+      // Work-time rows (durations, status) are visible to everyone in the organization.
+      // The screen capture itself is only returned for employees the caller is
+      // authorized to monitor (enforced in SQL); for everyone else the image path is
+      // withheld and the row is flagged with image_restricted.
+      const imageScope = monitoringScopeSql(policyViewer(req), params, "sl.user_id");
       let queryStr = `
-        SELECT sl.id, sl.screenshot_path, sl.captured_at, sl.display_width, sl.display_height, sl.status, sl.duration_seconds, sl.active_seconds, sl.idle_seconds, sl.user_id, u.name as user_name, u.email as user_email
+        SELECT sl.id,
+               CASE WHEN (${imageScope}) OR sl.screenshot_path IN ${MARKER_PATHS_SQL} THEN sl.screenshot_path ELSE NULL END AS screenshot_path,
+               NOT (${imageScope}) AS image_restricted,
+               sl.captured_at, sl.display_width, sl.display_height, sl.status, sl.duration_seconds, sl.active_seconds, sl.idle_seconds, sl.user_id, u.name as user_name, u.email as user_email
         FROM screen_logs sl
         JOIN users u ON sl.user_id = u.id
         WHERE u.organization_id IS NOT DISTINCT FROM $1
           AND sl.screenshot_path != 'SESSION_STOPPED'
       `;
-
-      // Only employees the caller is authorized to monitor (enforced in SQL).
-      queryStr += ` AND ${monitoringScopeSql(policyViewer(req), params, "sl.user_id")}`;
 
       if (typeof userId === "string" && userId) {
         params.push(userId);
@@ -274,7 +281,7 @@ export class MonitoringController {
       }
 
       if (imagesOnly === "true") {
-        queryStr += ` AND sl.screenshot_path NOT IN ('SESSION_STARTED', 'LUNCH_START', 'LUNCH_STOP', 'DELETED')`;
+        queryStr += ` AND sl.screenshot_path NOT IN ${MARKER_PATHS_SQL} AND (${imageScope})`;
       }
 
       // Date bounds are IST calendar days, applied as half-open timestamp ranges so
