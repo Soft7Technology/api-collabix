@@ -290,6 +290,7 @@ router.post(
 
 router.post("/monitoring/start", MonitoringController.startMonitoring);
 router.post("/monitoring/stop", MonitoringController.stopMonitoring);
+router.post("/monitoring/offline-break/sync", MonitoringController.syncOfflineBreak);
 
 router.post(
   "/monitoring/session/start",
