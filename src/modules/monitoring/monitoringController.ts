@@ -82,12 +82,14 @@ export class MonitoringController {
         Number.isFinite(Number(activeRaw)) && Number.isFinite(Number(idleRaw));
       let activeSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(activeRaw))) : 0;
       let idleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
+      const isRequestedInactive = req.body?.status === "inactive" || req.body?.status === "idle";
       const statusParam = hasActivityCounters
-        ? ((idleSeconds > activeSeconds && idleSeconds > 0) ||
-           (activeSeconds === 0 && idleSeconds === 0 && (req.body?.status === "inactive" || req.body?.status === "idle"))
+        ? (isRequestedInactive && (idleSeconds > 0 || activeSeconds === 0)
             ? "inactive"
-            : "active")
-        : ((req.body?.status === "inactive" || req.body?.status === "idle") ? "inactive" : "active");
+            : (!isRequestedInactive && activeSeconds > 0
+                ? "active"
+                : (idleSeconds > activeSeconds ? "inactive" : "active")))
+        : (isRequestedInactive ? "inactive" : "active");
 
       // If this is a late-arriving offline queued screenshot for a segment that has already
       // been closed/reconciled by SESSION_STOPPED or SESSION_STARTED, keep the image log
@@ -129,6 +131,13 @@ export class MonitoringController {
               durationSeconds = Math.min(maxDurationSec, Math.floor(elapsed / 1000));
             }
           }
+        }
+        if (statusParam === "inactive") {
+          idleSeconds = durationSeconds;
+          activeSeconds = 0;
+        } else {
+          activeSeconds = durationSeconds;
+          idleSeconds = 0;
         }
       }
 
@@ -240,6 +249,7 @@ export class MonitoringController {
     const { rows } = await db.query(
       `SELECT
          COALESCE(SUM(CASE WHEN (status = 'active' OR status = 'inactive' OR (status = 'stopped' AND duration_seconds > 0)) THEN duration_seconds ELSE 0 END), 0)::int AS today_seconds,
+         COALESCE(SUM(CASE WHEN COALESCE(idle_seconds, 0) > 0 THEN idle_seconds WHEN status = 'inactive' THEN duration_seconds ELSE 0 END), 0)::int AS today_idle_seconds,
          COALESCE(SUM(CASE WHEN status = 'lunch' THEN duration_seconds ELSE 0 END), 0)::int AS today_lunch_seconds
        FROM screen_logs
        WHERE user_id = $1
@@ -248,8 +258,33 @@ export class MonitoringController {
     );
     return {
       todaySeconds: Number(rows[0]?.today_seconds) || 0,
+      todayIdleSeconds: Number(rows[0]?.today_idle_seconds) || 0,
       todayLunchSeconds: Number(rows[0]?.today_lunch_seconds) || 0,
     };
+  }
+
+  private static resolveSplitForDuration(
+    durationSeconds: number,
+    activeSeconds: number,
+    idleSeconds: number,
+    isIdle: boolean,
+  ) {
+    const total = Math.max(0, Math.floor(durationSeconds));
+    const counterTotal = activeSeconds + idleSeconds;
+    if (counterTotal > 0) {
+      if (counterTotal >= total) {
+        const scaledIdle = Math.round((idleSeconds / counterTotal) * total);
+        const finalIdle = Math.min(total, Math.max(0, scaledIdle));
+        return { activeSeconds: total - finalIdle, idleSeconds: finalIdle };
+      }
+      const remainder = total - counterTotal;
+      return isIdle
+        ? { activeSeconds, idleSeconds: idleSeconds + remainder }
+        : { activeSeconds: activeSeconds + remainder, idleSeconds };
+    }
+    return isIdle
+      ? { activeSeconds: 0, idleSeconds: total }
+      : { activeSeconds: total, idleSeconds: 0 };
   }
 
   private static async getCurrentSessionLoggedTotals(userId: string) {
@@ -335,6 +370,7 @@ export class MonitoringController {
         success: true,
         message: "Monitoring session started.",
         todaySeconds: totals.todaySeconds,
+        todayIdleSeconds: totals.todayIdleSeconds,
         todayLunchSeconds: totals.todayLunchSeconds,
       });
     } catch (error) {
@@ -368,13 +404,14 @@ export class MonitoringController {
         const logged = await MonitoringController.getCurrentSessionLoggedTotals(req.user.id);
         const targetSessionSeconds = Math.max(0, Math.floor(Number(sessionRaw)));
         durationSeconds = Math.max(0, targetSessionSeconds - logged.durationSeconds);
-        if (req.body?.is_idle === true) {
-          idleSeconds = durationSeconds;
-          activeSeconds = 0;
-        } else {
-          activeSeconds = durationSeconds;
-          idleSeconds = 0;
-        }
+        const split = MonitoringController.resolveSplitForDuration(
+          durationSeconds,
+          activeSeconds,
+          idleSeconds,
+          req.body?.is_idle === true,
+        );
+        activeSeconds = split.activeSeconds;
+        idleSeconds = split.idleSeconds;
       } else if (!hasActivityCounters) {
         const { maxGapMs, maxDurationSec } = await MonitoringController.getGapLimits(req.user.organization_id);
 
@@ -410,6 +447,7 @@ export class MonitoringController {
         success: true,
         message: "Monitoring stopped successfully.",
         todaySeconds: totals.todaySeconds,
+        todayIdleSeconds: totals.todayIdleSeconds,
         todayLunchSeconds: totals.todayLunchSeconds,
       });
     } catch (error) {
@@ -434,6 +472,15 @@ export class MonitoringController {
         sessionRaw !== undefined && Number.isFinite(Number(sessionRaw)) && Number(sessionRaw) >= 0;
       const shouldResume = req.body?.resume !== false;
       const isIdle = req.body?.is_idle === true;
+      const activeRaw = req.body?.active_seconds;
+      const idleRaw = req.body?.idle_seconds;
+      const hasActivityCounters =
+        activeRaw !== undefined &&
+        idleRaw !== undefined &&
+        Number.isFinite(Number(activeRaw)) &&
+        Number.isFinite(Number(idleRaw));
+      const reqActiveSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(activeRaw))) : 0;
+      const reqIdleSeconds = hasActivityCounters ? Math.max(0, Math.floor(Number(idleRaw))) : 0;
 
       const logged = hasSessionSeconds
         ? await MonitoringController.getCurrentSessionLoggedTotals(userId)
@@ -449,12 +496,16 @@ export class MonitoringController {
         await client.query("BEGIN;");
 
         if (hasSessionSeconds) {
-          const activeTail = isIdle ? 0 : remainingWorkSeconds;
-          const idleTail = isIdle ? remainingWorkSeconds : 0;
+          const split = MonitoringController.resolveSplitForDuration(
+            remainingWorkSeconds,
+            reqActiveSeconds,
+            reqIdleSeconds,
+            isIdle,
+          );
           await client.query(
             `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds, active_seconds, idle_seconds, captured_at)
              VALUES ($1, 'SESSION_STOPPED', 'stopped', $2, $3, $4, NOW() - INTERVAL '3 milliseconds');`,
-            [userId, remainingWorkSeconds, activeTail, idleTail]
+            [userId, remainingWorkSeconds, split.activeSeconds, split.idleSeconds]
           );
         }
 
@@ -494,6 +545,7 @@ export class MonitoringController {
         message: "Offline break synced successfully.",
         breakSecondsAdded: breakSeconds,
         todaySeconds: totals.todaySeconds,
+        todayIdleSeconds: totals.todayIdleSeconds,
         todayLunchSeconds: totals.todayLunchSeconds,
       });
     } catch (error) {
