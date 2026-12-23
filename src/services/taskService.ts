@@ -1,6 +1,7 @@
 import { db, pool } from "../db/index.js";
 import { ProjectService } from "./projectService.js";
 import { DateRange, nextDate } from "../utils/dateRange.js";
+import { assertProjectInOrg, assertSprintInOrg, normalizeOrgMemberIds, newEntityId } from "../utils/orgOwnership.js";
 
 function getTodayIST(): string {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
@@ -210,6 +211,14 @@ export class TaskService {
   }
 
   static async create(task: TaskInput, organizationId?: string | null) {
+    // The project, sprint and assignees must all belong to the caller's organization.
+    await assertProjectInOrg(task.projectId, organizationId);
+    await assertSprintInOrg(task.sprintId, organizationId, task.projectId);
+    await normalizeOrgMemberIds(
+      String(task.assigneeId || "").split(",").map((v) => v.trim()).filter(Boolean),
+      organizationId,
+    );
+
     // Validate assignees exist in project
     const { rows: members } = await db.query(
       "SELECT member_id FROM project_members WHERE project_id = $1;",
@@ -238,7 +247,7 @@ export class TaskService {
       finalIsAuto = true;
     }
 
-    const id = `t${Date.now()}`;
+    const id = newEntityId("t");
     const createdAt = new Date().toISOString();
     const client = await pool.connect();
     try {
@@ -317,10 +326,16 @@ export class TaskService {
     }
   }
 
-  static async update(id: string, patch: Partial<TaskInput>) {
+  static async update(id: string, patch: Partial<TaskInput>, organizationId?: string | null) {
     const currentTask = await this.getById(id);
     if (!currentTask) {
       throw new Error("Task not found");
+    }
+    if (patch.projectId !== undefined && patch.projectId !== currentTask.projectId) {
+      await assertProjectInOrg(patch.projectId, organizationId);
+    }
+    if (patch.sprintId !== undefined) {
+      await assertSprintInOrg(patch.sprintId, organizationId, patch.projectId ?? currentTask.projectId);
     }
     const finalProjectId =
       patch.projectId !== undefined ? patch.projectId : currentTask.projectId;

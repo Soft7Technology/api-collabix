@@ -46,6 +46,10 @@ export class DiscussionController {
   static async getReplies(req: Request, res: Response, next: NextFunction) {
     try {
       const { discussionId } = req.params;
+      if (!(await DiscussionService.isAccessible(discussionId, req.user?.organization_id, !!req.user?.is_super_admin))) {
+        res.status(404).json({ error: { message: "Discussion not found", status: 404 } });
+        return;
+      }
       const replies = await DiscussionService.getReplies(discussionId);
       res.json(replies);
     } catch (error) {
@@ -60,6 +64,10 @@ export class DiscussionController {
         return;
       }
       const { discussionId } = req.params;
+      if (!(await DiscussionService.isAccessible(discussionId, req.user?.organization_id, !!req.user?.is_super_admin))) {
+        res.status(404).json({ error: { message: "Discussion not found", status: 404 } });
+        return;
+      }
       const { content, attachments } = req.body;
 
       if (!content || !content.trim()) {
@@ -86,6 +94,10 @@ export class DiscussionController {
         return;
       }
       const { id } = req.params;
+      if (!(await DiscussionService.isAccessible(id, req.user?.organization_id, !!req.user?.is_super_admin))) {
+        res.status(404).json({ error: { message: "Discussion not found", status: 404 } });
+        return;
+      }
       const result = await DiscussionService.toggleResolve(id, req.user.id);
       if (!result) {
         res.status(404).json({ error: { message: "Discussion not found", status: 404 } });
@@ -104,6 +116,10 @@ export class DiscussionController {
         return;
       }
       const { id } = req.params;
+      if (!(await DiscussionService.isAccessible(id, req.user?.organization_id, !!req.user?.is_super_admin))) {
+        res.status(404).json({ error: { message: "Discussion not found", status: 404 } });
+        return;
+      }
       const deleted = await DiscussionService.delete(id, req.user.id, req.user.is_super_admin || false);
       if (!deleted) {
         res.status(404).json({ error: { message: "Discussion not found or forbidden", status: 404 } });

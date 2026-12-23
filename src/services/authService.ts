@@ -633,6 +633,13 @@ export class AuthService {
         [emailLower, tokenHash],
       );
 
+      // A reset means the old password may be compromised: end all existing sessions.
+      await client.query(
+        `UPDATE refresh_tokens SET revoked_at = NOW()
+         WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE email = $1);`,
+        [emailLower],
+      );
+
       await client.query("COMMIT;");
     } catch (error) {
       await client.query("ROLLBACK;");

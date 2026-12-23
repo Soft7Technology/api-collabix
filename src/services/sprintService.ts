@@ -1,4 +1,5 @@
 import { db } from "../db/index.js";
+import { assertProjectInOrg, assertSprintInOrg, normalizeOrgMemberIds, newEntityId } from "../utils/orgOwnership.js";
 
 export interface SprintInput {
   projectId: string;
@@ -26,7 +27,8 @@ export class SprintService {
   }
 
   static async create(sprint: SprintInput, organizationId?: string | null) {
-    const id = `s${Date.now()}`;
+    await assertProjectInOrg(sprint.projectId, organizationId);
+    const id = newEntityId("s");
     const { rows } = await db.query(
       `INSERT INTO sprints (id, project_id, name, start_date, end_date, organization_id)
        VALUES ($1, $2, $3, $4, $5, $6)
@@ -65,7 +67,8 @@ export class SprintService {
     let index = 1;
 
     if (patch.projectId !== undefined) {
-      fieldsToUpdate.push(`project_id = $${index++}`);
+      await assertProjectInOrg(patch.projectId, organizationId);
+      fieldsToUpdate.push(`project_id = ${index++}`);
       values.push(patch.projectId);
     }
     if (patch.name !== undefined) {

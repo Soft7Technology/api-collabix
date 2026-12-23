@@ -13,6 +13,7 @@ import { errorHandler } from "./middleware/errorHandler.js";
 import { AuthController } from "./modules/auth/authController.js";
 import { db } from "./db/index.js";
 import { SuperService } from "./services/superService.js";
+import { MonitoringController } from "./modules/monitoring/monitoringController.js";
 
 const app = express();
 
@@ -32,7 +33,19 @@ if (process.env.NODE_ENV === "development") {
   app.use(morgan("dev"));
 }
 
-// Serve uploaded screenshots & attachments statically with cross-origin headers
+// Screenshots are private monitoring data: serve them only to signed-in users who
+// are authorized to monitor the captured employee (never as public static files).
+app.use(
+  "/uploads/screenshots",
+  (req, res, next) => {
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    next();
+  },
+  authenticateUser,
+  MonitoringController.serveLocalScreenshot,
+);
+
+// Serve other uploads (attachments, avatars) statically with cross-origin headers
 app.use(
   "/uploads",
   (req, res, next) => {

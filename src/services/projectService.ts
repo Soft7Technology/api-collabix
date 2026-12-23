@@ -1,4 +1,5 @@
 import { db, pool } from "../db/index.js";
+import { assertProjectInOrg, assertSprintInOrg, normalizeOrgMemberIds, newEntityId } from "../utils/orgOwnership.js";
 
 export interface ProjectInput {
   name: string;
@@ -103,7 +104,8 @@ export class ProjectService {
   }
 
   static async create(project: ProjectInput, organizationId?: string | null) {
-    const id = `p${Date.now()}`;
+    project = { ...project, memberIds: await normalizeOrgMemberIds(project.memberIds, organizationId) };
+    const id = newEntityId("p");
     const client = await pool.connect();
     const deptId =
       project.departmentId && project.departmentId !== "none"
@@ -166,6 +168,9 @@ export class ProjectService {
     organizationId?: string | null,
   ) {
     if (!organizationId) return null;
+    if (patch.memberIds !== undefined) {
+      patch = { ...patch, memberIds: await normalizeOrgMemberIds(patch.memberIds, organizationId) };
+    }
     const client = await pool.connect();
     try {
       await client.query("BEGIN");

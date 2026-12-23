@@ -126,6 +126,25 @@ export class ProjectController {
         return;
       }
 
+      // Teammates (rank 4) may not edit projects. The only exception is the task
+      // assignment flow: members with task-creation rights may add (never remove)
+      // project members, and change nothing else.
+      const rank = req.user?.role_rank ?? 4;
+      if (!req.user?.is_super_admin && rank > 3) {
+        const body = req.body || {};
+        const keys = Object.keys(body);
+        const onlyMembers = keys.length > 0 && keys.every((k) => k === "memberIds");
+        const existingIds: string[] = existingProject.memberIds || [];
+        const nextIds: string[] = Array.isArray(body.memberIds) ? body.memberIds : [];
+        const onlyAdds = existingIds.every((mid) => nextIds.includes(mid));
+        if (!(req.user?.can_create_tasks && onlyMembers && onlyAdds)) {
+          res.status(403).json({
+            error: { message: "Forbidden: Teammates cannot edit projects.", status: 403 },
+          });
+          return;
+        }
+      }
+
       const project = await ProjectService.update(
         id,
         req.body,
