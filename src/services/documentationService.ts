@@ -41,6 +41,7 @@ export interface WorkReportFilters {
   search?: string;
   onlyMine?: boolean;
   roleFilter?: "employee" | "admin";
+  sortBy?: "newest" | "oldest";
   organizationId?: string | null;
   userCtx?: {
     id: string;
@@ -179,6 +180,7 @@ export class DocumentationService {
       departmentId,
       search,
       onlyMine,
+      sortBy,
       organizationId,
       userCtx,
     } = filters;
@@ -235,7 +237,13 @@ export class DocumentationService {
     // Search query (title, summary, employee name)
     if (search && search.trim() !== "") {
       conditions.push(
-        `(r.title ILIKE $${paramIndex} OR r.summary ILIKE $${paramIndex} OR u.name ILIKE $${paramIndex} OR r.project_name ILIKE $${paramIndex})`
+        `(COALESCE(r.title, '') ILIKE $${paramIndex}
+          OR COALESCE(r.summary, '') ILIKE $${paramIndex}
+          OR COALESCE(u.name, '') ILIKE $${paramIndex}
+          OR COALESCE(r.project_name, '') ILIKE $${paramIndex}
+          OR COALESCE(r.period, '') ILIKE $${paramIndex}
+          OR COALESCE(r.tasks::text, '') ILIKE $${paramIndex}
+          OR COALESCE(r.skills::text, '') ILIKE $${paramIndex})`
       );
       values.push(`%${search.trim()}%`);
       paramIndex++;
@@ -257,7 +265,7 @@ export class DocumentationService {
       LEFT JOIN departments d ON u.department_id = d.id
       LEFT JOIN roles ON u.role_id = roles.id
       ${whereClause}
-      ORDER BY r.created_at DESC;
+      ORDER BY r.created_at ${sortBy === "oldest" ? "ASC" : "DESC"};
     `;
 
     const { rows } = await db.query(query, values);
@@ -686,6 +694,177 @@ export class DocumentationService {
 
     const res = await db.query(query, values);
     return (res.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * Database-backed work overview for the Documentation dashboard.
+   * Logged hours come from screen_logs; task/project counts come from tasks.
+   */
+  static async getWorkOverview(
+    organizationId: string | null,
+    userCtx?: any,
+    roleFilter?: "employee" | "admin",
+  ): Promise<{
+    completedTasksCount: number;
+    inProgressTasksCount: number;
+    totalHoursLogged: number;
+    projectsWorkedCount: number;
+    activityData: Array<{ day: string; hours: number; completed: number; inProgress: number }>;
+  }> {
+    const isAdmin = this.isUserAdmin(userCtx) && roleFilter !== "employee";
+    const taskConditions: string[] = [];
+    const taskValues: any[] = [];
+    let taskParam = 1;
+
+    if (organizationId) {
+      taskConditions.push(`t.organization_id = $${taskParam++}`);
+      taskValues.push(organizationId);
+    }
+    if (!isAdmin && userCtx?.id) {
+      taskConditions.push(`(',' || REGEXP_REPLACE(LOWER(COALESCE(t.assignee_id, '')), '\\s+', '', 'g') || ',') LIKE ('%,' || LOWER($${taskParam++}) || ',%')`);
+      taskValues.push(userCtx.id);
+    }
+
+    const taskWhere = taskConditions.length ? `WHERE ${taskConditions.join(" AND ")}` : "";
+    const taskResult = await db.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(t.status, '')) IN ('done', 'completed'))::int AS completed_count,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(t.status, '')) IN ('in_progress', 'in progress'))::int AS in_progress_count,
+         COUNT(DISTINCT t.project_id)::int AS projects_count
+       FROM tasks t
+       ${taskWhere};`,
+      taskValues,
+    );
+
+    const logConditions: string[] = [
+      `(sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date >= (NOW() AT TIME ZONE 'Asia/Kolkata')::date - 6`,
+      `sl.status IN ('active', 'inactive', 'stopped')`,
+      `COALESCE(sl.duration_seconds, 0) > 0`,
+    ];
+    const logValues: any[] = [];
+    let logParam = 1;
+
+    if (organizationId) {
+      logConditions.push(`u.organization_id = $${logParam++}`);
+      logValues.push(organizationId);
+    }
+    if (!isAdmin && userCtx?.id) {
+      logConditions.push(`sl.user_id = $${logParam++}`);
+      logValues.push(userCtx.id);
+    }
+
+    const logResult = await db.query(
+      `SELECT
+         (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date::text AS activity_date,
+         COALESCE(SUM(sl.duration_seconds), 0)::numeric AS duration_seconds
+       FROM screen_logs sl
+       INNER JOIN users u ON u.id = sl.user_id
+       WHERE ${logConditions.join(" AND ")}
+       GROUP BY (sl.captured_at AT TIME ZONE 'Asia/Kolkata')::date
+       ORDER BY activity_date;`,
+      logValues,
+    );
+
+    const hoursByDate = new Map<string, number>();
+    let totalSeconds = 0;
+    for (const row of logResult.rows) {
+      const seconds = Number(row.duration_seconds) || 0;
+      totalSeconds += seconds;
+      hoursByDate.set(String(row.activity_date).slice(0, 10), seconds / 3600);
+    }
+
+    const activityData = Array.from({ length: 7 }, (_, offset) => {
+      const date = new Date();
+      date.setHours(12, 0, 0, 0);
+      date.setDate(date.getDate() - (6 - offset));
+      const dateKey = [
+        date.getFullYear(),
+        String(date.getMonth() + 1).padStart(2, "0"),
+        String(date.getDate()).padStart(2, "0"),
+      ].join("-");
+      return {
+        day: date.toLocaleDateString("en-US", { weekday: "short" }),
+        hours: Number((hoursByDate.get(dateKey) || 0).toFixed(2)),
+        completed: 0,
+        inProgress: 0,
+      };
+    });
+
+    // Populate task activity counts by update date for the same seven-day window.
+    const taskActivityConditions: string[] = [
+      `COALESCE(NULLIF(t.updated_at, '')::timestamp, t.created_at::timestamp) >= (NOW() AT TIME ZONE 'Asia/Kolkata')::date - 6`,
+    ];
+    const taskActivityValues: any[] = [];
+    let taskActivityParam = 1;
+    if (organizationId) {
+      taskActivityConditions.push(`t.organization_id = $${taskActivityParam++}`);
+      taskActivityValues.push(organizationId);
+    }
+    if (!isAdmin && userCtx?.id) {
+      taskActivityConditions.push(`(',' || REGEXP_REPLACE(LOWER(COALESCE(t.assignee_id, '')), '\\s+', '', 'g') || ',') LIKE ('%,' || LOWER($${taskActivityParam++}) || ',%')`);
+      taskActivityValues.push(userCtx.id);
+    }
+    const taskActivityResult = await db.query(
+      `SELECT
+         TO_CHAR(COALESCE(NULLIF(t.updated_at, '')::timestamp, t.created_at::timestamp)::date, 'Dy') AS day,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(t.status, '')) IN ('done', 'completed'))::int AS completed,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(t.status, '')) IN ('in_progress', 'in progress'))::int AS in_progress
+       FROM tasks t
+       WHERE ${taskActivityConditions.join(" AND ")}
+       GROUP BY COALESCE(NULLIF(t.updated_at, '')::timestamp, t.created_at::timestamp)::date;`,
+      taskActivityValues,
+    );
+    const taskActivityByDay = new Map<string, { completed: number; inProgress: number }>();
+    for (const row of taskActivityResult.rows) {
+      taskActivityByDay.set(String(row.day).slice(0, 3), {
+        completed: Number(row.completed) || 0,
+        inProgress: Number(row.in_progress) || 0,
+      });
+    }
+    for (const day of activityData) {
+      const counts = taskActivityByDay.get(day.day);
+      if (counts) {
+        day.completed = counts.completed;
+        day.inProgress = counts.inProgress;
+      }
+    }
+
+    const projectTaskConditions: string[] = [];
+    const projectReportConditions: string[] = [];
+    const projectValues: any[] = [];
+    let projectParam = 1;
+    if (organizationId) {
+      projectTaskConditions.push(`organization_id = $${projectParam}`);
+      projectReportConditions.push(`organization_id = $${projectParam}`);
+      projectValues.push(organizationId);
+      projectParam++;
+    }
+    if (!isAdmin && userCtx?.id) {
+      projectTaskConditions.push(`(',' || REGEXP_REPLACE(LOWER(COALESCE(assignee_id, '')), '\\s+', '', 'g') || ',') LIKE ('%,' || LOWER($${projectParam}) || ',%')`);
+      projectReportConditions.push(`user_id = $${projectParam}`);
+      projectValues.push(userCtx.id);
+      projectParam++;
+    }
+    const projectTaskWhere = projectTaskConditions.length ? `WHERE ${projectTaskConditions.join(" AND ")} AND project_id IS NOT NULL` : "WHERE project_id IS NOT NULL";
+    const projectReportWhere = projectReportConditions.length ? `WHERE ${projectReportConditions.join(" AND ")} AND project_id IS NOT NULL` : "WHERE project_id IS NOT NULL";
+    const projectCountResult = await db.query(
+      `SELECT COUNT(DISTINCT project_id)::int AS projects_count
+       FROM (
+         SELECT project_id FROM tasks ${projectTaskWhere}
+         UNION
+         SELECT project_id FROM work_reports ${projectReportWhere}
+       ) project_activity;`,
+      projectValues,
+    );
+    const projectsWorkedCount = Number(projectCountResult.rows[0]?.projects_count) || 0;
+    const taskStats = taskResult.rows[0] || {};
+    return {
+      completedTasksCount: Number(taskStats.completed_count) || 0,
+      inProgressTasksCount: Number(taskStats.in_progress_count) || 0,
+      totalHoursLogged: Number((totalSeconds / 3600).toFixed(2)),
+      projectsWorkedCount,
+      activityData,
+    };
   }
 
   /**

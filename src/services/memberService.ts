@@ -169,6 +169,14 @@ export class MemberService {
     },
     dateRange?: DateRange,
     departmentId?: string,
+    filters?: {
+      projectId?: string;
+      search?: string;
+      role?: string;
+      status?: string;
+      taskAssignment?: string;
+      performance?: string;
+    },
   ) {
     if (!organizationId) {
       return [];
@@ -250,16 +258,132 @@ export class MemberService {
 
     queryStr += " AND u.status = 'ACTIVE'";
 
-    // Optional department filter
-    if (departmentId) {
-      params.push(departmentId);
-      queryStr += ` AND u.department_id = $${params.length}`;
+    // Project membership is constrained in the database, not by a frontend array.
+    if (filters?.projectId) {
+      params.push(filters.projectId);
+      queryStr += ` AND EXISTS (
+        SELECT 1 FROM project_members pm
+        WHERE pm.project_id = $${params.length}
+          AND pm.member_id = u.id
+      )`;
+    }
+
+    // Role filter supports both the system role and the user's job designation.
+    if (filters?.role && filters.role !== "all") {
+      params.push(filters.role);
+      queryStr += ` AND (LOWER(COALESCE(sys_role.name, '')) = LOWER($${params.length})
+        OR LOWER(COALESCE(u.role, '')) = LOWER($${params.length}))`;
+    }
+
+    // Department dropdown sends the visible department name on Project Workspace,
+    // while other Team pages may send a department UUID.
+    const selectedDepartment = departmentId || undefined;
+    if (selectedDepartment && selectedDepartment !== "all") {
+      params.push(selectedDepartment);
+      queryStr += ` AND (u.department_id::text = $${params.length}
+        OR LOWER(COALESCE(d.name, '')) = LOWER($${params.length}))`;
+    }
+
+    if (filters?.search?.trim()) {
+      const searchParam = `%${filters.search.trim()}%`;
+      params.push(searchParam);
+      const searchIndex = params.length;
+      let taskSearch = "";
+      if (filters.projectId) {
+        params.push(filters.projectId);
+        const taskProjectIndex = params.length;
+        taskSearch = ` OR EXISTS (
+          SELECT 1 FROM tasks search_task
+          WHERE search_task.project_id = $${taskProjectIndex}
+            AND search_task.title ILIKE $${searchIndex}
+            AND POSITION(',' || u.id || ',' IN ',' || REGEXP_REPLACE(COALESCE(search_task.assignee_id, ''), '\\s+', '', 'g') || ',') > 0
+        )`;
+      }
+      queryStr += ` AND (
+        u.name ILIKE $${searchIndex}
+        OR COALESCE(u.email, '') ILIKE $${searchIndex}
+        OR COALESCE(sys_role.name, '') ILIKE $${searchIndex}
+        OR COALESCE(u.role, '') ILIKE $${searchIndex}
+        OR COALESCE(d.name, '') ILIKE $${searchIndex}
+        ${taskSearch}
+      )`;
     }
 
     const { rows } = await db.query(queryStr, params);
 
     const allowed = await MemberService.getMonitorableIds(organizationId, userCtx);
-    return rows.map((r) => MemberService.redactMonitoring(this.mapMemberWithMonitoring(r, includeOngoing), allowed));
+    let members = rows.map((r: any) =>
+      MemberService.redactMonitoring(this.mapMemberWithMonitoring(r, includeOngoing), allowed)
+    );
+
+    // Resolve approved leave status server-side for the selected members.
+    if (members.length > 0 && filters?.status === "On Leave") {
+      const memberIds = members.map((member: any) => String(member.id));
+      const { rows: leaveRows } = await db.query(
+        `SELECT DISTINCT member_id::text AS member_id
+         FROM leaves
+         WHERE member_id::text = ANY($1::text[])
+           AND status = 'APPROVED'
+           AND start_date <= CURRENT_DATE
+           AND end_date >= CURRENT_DATE
+           AND ($2::text IS NULL OR organization_id::text = $2::text);`,
+        [memberIds, organizationId || null],
+      );
+      const onLeaveIds = new Set(leaveRows.map((row: any) => row.member_id));
+      members = members
+        .filter((member: any) => onLeaveIds.has(String(member.id)))
+        .map((member: any) => ({ ...member, status: "On Leave" }));
+    } else if (filters?.status && filters.status !== "all") {
+      members = members.filter((member: any) => {
+        if (filters.status === "Busy") return member.status === "Busy" || member.status === "Break";
+        return String(member.status || "").toLowerCase() === String(filters.status).toLowerCase();
+      });
+    }
+
+    // Assignment and performance are based on this project's tasks and are
+    // evaluated on the server so the browser never filters the full team list.
+    if (
+      filters?.projectId &&
+      ((filters.taskAssignment && filters.taskAssignment !== "all") ||
+        (filters.performance && filters.performance !== "all"))
+    ) {
+      const { rows: taskRows } = await db.query(
+        `SELECT assignee_id, status FROM tasks WHERE project_id = $1;`,
+        [filters.projectId],
+      );
+      const taskStats = new Map<string, { total: number; completed: number }>();
+      for (const member of members as any[]) {
+        taskStats.set(String(member.id), { total: 0, completed: 0 });
+      }
+      for (const task of taskRows) {
+        const assigneeIds = String(task.assignee_id || "")
+          .split(",")
+          .map((value) => value.trim())
+          .filter(Boolean);
+        for (const assigneeId of assigneeIds) {
+          const stats = taskStats.get(assigneeId);
+          if (stats) {
+            stats.total += 1;
+            if (task.status === "done") stats.completed += 1;
+          }
+        }
+      }
+
+      members = members.filter((member: any) => {
+        const stats = taskStats.get(String(member.id)) || { total: 0, completed: 0 };
+        if (filters.taskAssignment === "assigned" && stats.total === 0) return false;
+        if (filters.taskAssignment === "unassigned" && stats.total > 0) return false;
+        if (filters.performance && filters.performance !== "all") {
+          const rate = stats.total > 0 ? (stats.completed / stats.total) * 100 : 0;
+          if (filters.performance === "high" && rate < 80) return false;
+          if (filters.performance === "medium" && (rate < 40 || rate >= 80)) return false;
+          if (filters.performance === "low" && rate >= 40) return false;
+        }
+        return true;
+      });
+    }
+
+    return members;
   }
 
   static async getById(

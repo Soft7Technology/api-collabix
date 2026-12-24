@@ -1,5 +1,4 @@
 import { db, pool } from "../db/index.js";
-import { assertProjectInOrg, assertSprintInOrg, normalizeOrgMemberIds, newEntityId } from "../utils/orgOwnership.js";
 
 export interface ProjectInput {
   name: string;
@@ -22,58 +21,46 @@ export class ProjectService {
       isSuperAdmin?: boolean;
     },
     departmentId?: string,
+    filters: { status?: string; search?: string } = {},
   ) {
-    if (userCtx && !userCtx.organizationId && !userCtx.isSuperAdmin) {
-      return [];
-    }
+    if (userCtx && !userCtx.organizationId && !userCtx.isSuperAdmin) return [];
 
     const isAdminOrManager =
       !userCtx ||
       userCtx.isSuperAdmin ||
       (userCtx.roleRank !== undefined && userCtx.roleRank <= 2) ||
       (userCtx.roleName &&
-        (userCtx.roleName.toLowerCase() === "admin" ||
-          userCtx.roleName.toLowerCase() === "super admin" ||
-          userCtx.roleName.toLowerCase() === "manager"));
+        ["admin", "super admin", "manager"].includes(userCtx.roleName.toLowerCase()));
 
-    if (isAdminOrManager) {
-      // Organization Admin / Superadmin: return all projects for this organization
-      const { rows } = await db.query(
-        `
-        SELECT p.*, COALESCE(array_agg(pm.member_id) FILTER (WHERE pm.member_id IS NOT NULL), '{}') AS "memberIds"
-        FROM projects p
-        LEFT JOIN project_members pm ON p.id = pm.project_id
-        WHERE p.organization_id = $1 AND ($2::uuid IS NULL OR p.department_id = $2::uuid)
-        GROUP BY p.id;
-      `,
-        [userCtx?.organizationId || null, departmentId || null],
-      );
-      return rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        description: r.description,
-        status: r.status,
-        progress: Number(r.progress),
-        taskCount: Number(r.task_count),
-        dueDate: r.due_date,
-        color: r.color,
-        memberIds: r.memberIds,
-        departmentId: r.department_id || null,
-      }));
+    const params: any[] = [userCtx?.organizationId || null, departmentId || null];
+    const conditions = [
+      `p.organization_id = $1`,
+      `($2::uuid IS NULL OR p.department_id = $2::uuid)`,
+    ];
+    if (filters.status) {
+      params.push(filters.status);
+      conditions.push(`p.status = $${params.length}`);
+    }
+    if (filters.search?.trim()) {
+      params.push(`%${filters.search.trim()}%`);
+      conditions.push(`(p.name ILIKE $${params.length} OR COALESCE(p.description, '') ILIKE $${params.length})`);
     }
 
-    // For all regular users: only return projects where the user is an explicit assigned member
-    const { rows } = await db.query(
-      `
+    let query = `
       SELECT p.*, COALESCE(array_agg(pm.member_id) FILTER (WHERE pm.member_id IS NOT NULL), '{}') AS "memberIds"
       FROM projects p
       LEFT JOIN project_members pm ON p.id = pm.project_id
-      WHERE p.organization_id = $2 AND ($3::uuid IS NULL OR p.department_id = $3::uuid)
+      WHERE ${conditions.join(" AND ")}
       GROUP BY p.id
-      HAVING ($1 = ANY(COALESCE(array_agg(pm.member_id) FILTER (WHERE pm.member_id IS NOT NULL), '{}')));
-    `,
-      [userCtx.id, userCtx.organizationId || null, departmentId || null],
-    );
+    `;
+
+    if (!isAdminOrManager && userCtx) {
+      params.push(userCtx.id);
+      query += ` HAVING ($${params.length} = ANY(COALESCE(array_agg(pm.member_id) FILTER (WHERE pm.member_id IS NOT NULL), '{}'))) `;
+    }
+
+    query += ";";
+    const { rows } = await db.query(query, params);
     return rows.map((r) => ({
       id: r.id,
       name: r.name,
@@ -104,8 +91,7 @@ export class ProjectService {
   }
 
   static async create(project: ProjectInput, organizationId?: string | null) {
-    project = { ...project, memberIds: await normalizeOrgMemberIds(project.memberIds, organizationId) };
-    const id = newEntityId("p");
+    const id = `p${Date.now()}`;
     const client = await pool.connect();
     const deptId =
       project.departmentId && project.departmentId !== "none"
@@ -168,9 +154,6 @@ export class ProjectService {
     organizationId?: string | null,
   ) {
     if (!organizationId) return null;
-    if (patch.memberIds !== undefined) {
-      patch = { ...patch, memberIds: await normalizeOrgMemberIds(patch.memberIds, organizationId) };
-    }
     const client = await pool.connect();
     try {
       await client.query("BEGIN");

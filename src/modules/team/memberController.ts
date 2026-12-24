@@ -16,20 +16,21 @@ export class MemberController {
           }
         : undefined;
 
-      const { startDate, endDate, departmentId } = req.query;
+      const {
+        startDate,
+        endDate,
+        departmentId,
+        projectId,
+        search,
+        role,
+        status,
+        taskAssignment,
+        performance,
+      } = req.query;
 
-      if (
-        departmentId !== undefined &&
-        (typeof departmentId !== "string" ||
-          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-            departmentId,
-          ))
-      ) {
+      if (departmentId !== undefined && typeof departmentId !== "string") {
         res.status(400).json({
-          error: {
-            message: "Invalid departmentId",
-            status: 400,
-          },
+          error: { message: "Invalid departmentId", status: 400 },
         });
         return;
       }
@@ -41,7 +42,15 @@ export class MemberController {
           startDate: typeof startDate === "string" ? startDate : undefined,
           endDate: typeof endDate === "string" ? endDate : undefined,
         },
-        typeof departmentId === "string" ? departmentId : undefined,
+        typeof departmentId === "string" && departmentId !== "all" ? departmentId : undefined,
+        {
+          projectId: typeof projectId === "string" ? projectId : undefined,
+          search: typeof search === "string" ? search : undefined,
+          role: typeof role === "string" && role !== "all" ? role : undefined,
+          status: typeof status === "string" && status !== "all" ? status : undefined,
+          taskAssignment: typeof taskAssignment === "string" && taskAssignment !== "all" ? taskAssignment : undefined,
+          performance: typeof performance === "string" && performance !== "all" ? performance : undefined,
+        },
       );
 
       res.json(members);
