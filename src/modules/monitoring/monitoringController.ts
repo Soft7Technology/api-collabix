@@ -155,10 +155,11 @@ export class MonitoringController {
       let idleSeconds = hasActivityCounters ? idleRaw! : 0;
       const reportedIdle = req.body?.status === "inactive" || req.body?.status === "idle";
       const statusParam = hasActivityCounters
-        ? ((idleSeconds > activeSeconds && idleSeconds > 0) ||
-           (activeSeconds === 0 && idleSeconds === 0 && reportedIdle)
+        ? (reportedIdle && (idleSeconds > 0 || activeSeconds === 0)
             ? "inactive"
-            : "active")
+            : (!reportedIdle && activeSeconds > 0
+                ? "active"
+                : (idleSeconds > activeSeconds ? "inactive" : "active")))
         : (reportedIdle ? "inactive" : "active");
 
       const { maxGapMs, maxDurationSec } = await MonitoringController.getGapLimits(req.user.organization_id);
@@ -224,6 +225,13 @@ export class MonitoringController {
         // Ignore stale gaps (e.g. unstopped tabs/sessions) so a new session starts at 0.
         if (elapsedMs > 0 && elapsedMs <= maxGapMs) {
           durationSeconds = Math.min(maxDurationSec, Math.floor(elapsedMs / 1000));
+        }
+        if (statusParam === "inactive") {
+          idleSeconds = durationSeconds;
+          activeSeconds = 0;
+        } else {
+          activeSeconds = durationSeconds;
+          idleSeconds = 0;
         }
       }
 
@@ -319,6 +327,7 @@ export class MonitoringController {
     const { rows } = await q.query(
       `SELECT
          COALESCE(SUM(CASE WHEN (status = 'active' OR status = 'inactive' OR (status = 'stopped' AND duration_seconds > 0)) THEN duration_seconds ELSE 0 END), 0)::int AS today_seconds,
+         COALESCE(SUM(CASE WHEN COALESCE(idle_seconds, 0) > 0 THEN idle_seconds WHEN status = 'inactive' THEN duration_seconds ELSE 0 END), 0)::int AS today_idle_seconds,
          COALESCE(SUM(CASE WHEN status = 'lunch' THEN duration_seconds ELSE 0 END), 0)::int AS today_lunch_seconds
        FROM screen_logs
        WHERE user_id = $1
@@ -328,8 +337,33 @@ export class MonitoringController {
     );
     return {
       todaySeconds: Number(rows[0]?.today_seconds) || 0,
+      todayIdleSeconds: Number(rows[0]?.today_idle_seconds) || 0,
       todayLunchSeconds: Number(rows[0]?.today_lunch_seconds) || 0,
     };
+  }
+
+  private static resolveSplitForDuration(
+    durationSeconds: number,
+    activeSeconds: number,
+    idleSeconds: number,
+    isIdle: boolean,
+  ) {
+    const total = Math.max(0, Math.floor(durationSeconds));
+    const counterTotal = activeSeconds + idleSeconds;
+    if (counterTotal > 0) {
+      if (counterTotal >= total) {
+        const scaledIdle = Math.round((idleSeconds / counterTotal) * total);
+        const finalIdle = Math.min(total, Math.max(0, scaledIdle));
+        return { activeSeconds: total - finalIdle, idleSeconds: finalIdle };
+      }
+      const remainder = total - counterTotal;
+      return isIdle
+        ? { activeSeconds, idleSeconds: idleSeconds + remainder }
+        : { activeSeconds: activeSeconds + remainder, idleSeconds };
+    }
+    return isIdle
+      ? { activeSeconds: 0, idleSeconds: total }
+      : { activeSeconds: total, idleSeconds: 0 };
   }
 
   /**
@@ -530,6 +564,7 @@ export class MonitoringController {
         success: true,
         message: "Monitoring session started.",
         todaySeconds: totals.todaySeconds,
+        todayIdleSeconds: totals.todayIdleSeconds,
         todayLunchSeconds: totals.todayLunchSeconds,
       });
     } catch (error) {
@@ -564,8 +599,12 @@ export class MonitoringController {
         let idleSeconds = 0;
         if (sessionSeconds !== null) {
           const tail = await MonitoringController.computeSessionTail(userId, sessionSeconds, client);
-          if (isIdle) idleSeconds = tail.tailSeconds;
-          else activeSeconds = tail.tailSeconds;
+          ({ activeSeconds, idleSeconds } = MonitoringController.resolveSplitForDuration(
+            tail.tailSeconds,
+            activeRaw ?? 0,
+            idleRaw ?? 0,
+            isIdle,
+          ));
         } else if (hasActivityCounters) {
           // Never accept more than the wall-clock time since the session window opened.
           ({ active: activeSeconds, idle: idleSeconds } = clampActivity(
@@ -594,6 +633,7 @@ export class MonitoringController {
         success: true,
         message: result.alreadyStopped ? "Monitoring already stopped." : "Monitoring stopped successfully.",
         todaySeconds: result.totals.todaySeconds,
+        todayIdleSeconds: result.totals.todayIdleSeconds,
         todayLunchSeconds: result.totals.todayLunchSeconds,
       });
     } catch (error) {
@@ -613,6 +653,10 @@ export class MonitoringController {
       const sessionSeconds = toNonNegativeInt(req.body?.session_seconds);
       const shouldResume = req.body?.resume !== false;
       const isIdle = req.body?.is_idle === true;
+      const activeRaw = toNonNegativeInt(req.body?.active_seconds);
+      const idleRaw = toNonNegativeInt(req.body?.idle_seconds);
+      const reqActiveSeconds = activeRaw ?? 0;
+      const reqIdleSeconds = idleRaw ?? 0;
 
       const outcome = await withUserTimerLock(userId, async (client) => {
         const session = await MonitoringController.getOpenSessionWindow(userId, client);
@@ -629,12 +673,16 @@ export class MonitoringController {
           const unaccounted = Math.max(0, session.elapsedSeconds + 5 - logged.durationSeconds - remainingWorkSeconds);
           breakSeconds = Math.min(reportedBreak, unaccounted);
 
-          const activeTail = isIdle ? 0 : remainingWorkSeconds;
-          const idleTail = isIdle ? remainingWorkSeconds : 0;
+          const split = MonitoringController.resolveSplitForDuration(
+            remainingWorkSeconds,
+            reqActiveSeconds,
+            reqIdleSeconds,
+            isIdle,
+          );
           await client.query(
             `INSERT INTO screen_logs (user_id, screenshot_path, status, duration_seconds, active_seconds, idle_seconds, captured_at)
              VALUES ($1, 'SESSION_STOPPED', 'stopped', $2, $3, $4, NOW() - INTERVAL '3 milliseconds');`,
-            [userId, remainingWorkSeconds, activeTail, idleTail]
+            [userId, remainingWorkSeconds, split.activeSeconds, split.idleSeconds]
           );
         }
 
@@ -670,6 +718,7 @@ export class MonitoringController {
         message: "Offline break synced successfully.",
         breakSecondsAdded: outcome.breakSeconds,
         todaySeconds: outcome.totals.todaySeconds,
+        todayIdleSeconds: outcome.totals.todayIdleSeconds,
         todayLunchSeconds: outcome.totals.todayLunchSeconds,
       });
     } catch (error) {
