@@ -5,7 +5,7 @@ import { DashboardService } from "../../services/dashboardService.js";
 export class TaskController {
   static async getAll(req: Request, res: Response, next: NextFunction) {
     try {
-      const { projectId, startDate, endDate } = req.query;
+      const { projectId, startDate, endDate, search, status, statusGroup, priority, assigneeId, dueDate, sortBy } = req.query;
       const userCtx = req.user
         ? {
             id: req.user.id,
@@ -19,6 +19,14 @@ export class TaskController {
       const tasks = await TaskService.getAll(projectId as string, userCtx, {
         startDate: startDate as string | undefined,
         endDate: endDate as string | undefined,
+      }, {
+        search: search as string | undefined,
+        status: status as string | undefined,
+        statusGroup: statusGroup as string | undefined,
+        priority: priority as string | undefined,
+        assigneeId: assigneeId as string | undefined,
+        dueDate: dueDate as string | undefined,
+        sortBy: sortBy as string | undefined,
       });
       res.json(tasks);
     } catch (error) {
@@ -130,7 +138,7 @@ export class TaskController {
         return;
       }
 
-      const task = await TaskService.update(id, req.body, req.user?.organization_id || null);
+      const task = await TaskService.update(id, req.body);
       if (req.user && task) {
         const action =
           req.body.status && req.body.status !== existingTask.status

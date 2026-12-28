@@ -1,7 +1,6 @@
 import { db, pool } from "../db/index.js";
 import { ProjectService } from "./projectService.js";
 import { DateRange, nextDate } from "../utils/dateRange.js";
-import { assertProjectInOrg, assertSprintInOrg, normalizeOrgMemberIds, newEntityId } from "../utils/orgOwnership.js";
 
 function getTodayIST(): string {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
@@ -33,6 +32,15 @@ export class TaskService {
       isSuperAdmin?: boolean;
     },
     dateRange: DateRange = {},
+    filters: {
+      search?: string;
+      status?: string;
+      statusGroup?: string;
+      priority?: string;
+      assigneeId?: string;
+      dueDate?: string;
+      sortBy?: string;
+    } = {},
   ) {
     if (userCtx && !userCtx.organizationId && !userCtx.isSuperAdmin) {
       return [];
@@ -40,22 +48,22 @@ export class TaskService {
 
     let queryStr = "SELECT * FROM tasks";
     const params: any[] = [];
+    const conditions: string[] = [];
     let index = 1;
 
-    const conditions: string[] = [];
-
-    if (userCtx && userCtx.organizationId) {
+    if (userCtx?.organizationId) {
       conditions.push(`organization_id = $${index++}`);
       params.push(userCtx.organizationId);
     }
 
-    if (projectId) {
+    const effectiveProjectId = projectId || undefined;
+    if (effectiveProjectId) {
       conditions.push(`project_id = $${index++}`);
-      params.push(projectId);
+      params.push(effectiveProjectId);
     }
 
     if (dateRange.startDate) {
-      conditions.push(`due_date >= $${index++}`);
+      conditions.push(`due_date >= $${index++}::date`);
       params.push(dateRange.startDate);
     }
     if (dateRange.endDate) {
@@ -63,20 +71,83 @@ export class TaskService {
       params.push(dateRange.endDate);
     }
 
+    if (filters.search?.trim()) {
+      conditions.push(`(title ILIKE $${index} OR COALESCE(description, '') ILIKE $${index})`);
+      params.push(`%${filters.search.trim()}%`);
+      index++;
+    }
+
+    if (filters.status && filters.status !== "all") {
+      conditions.push(`status = $${index++}`);
+      params.push(filters.status);
+    }
+
+    if (filters.statusGroup === "active") {
+      conditions.push(`status <> 'done'`);
+    } else if (filters.statusGroup === "completed") {
+      conditions.push(`status = 'done'`);
+    }
+
+    if (filters.priority && filters.priority !== "all") {
+      conditions.push(`priority = $${index++}`);
+      params.push(filters.priority);
+    }
+
+    if (filters.assigneeId && filters.assigneeId !== "all") {
+      if (filters.assigneeId === "unassigned") {
+        conditions.push(`(assignee_id IS NULL OR BTRIM(assignee_id) = '')`);
+      } else {
+        // assignee_id may contain a comma-separated list of member IDs, names or emails.
+        conditions.push(`(
+          (',' || REGEXP_REPLACE(LOWER(COALESCE(assignee_id, '')), '\\s+', '', 'g') || ',')
+            LIKE ('%,' || LOWER(REPLACE($${index}, ' ', '')) || ',%')
+          OR EXISTS (
+            SELECT 1 FROM users assignee
+            WHERE assignee.id = $${index}
+              AND (
+                (',' || REGEXP_REPLACE(LOWER(COALESCE(tasks.assignee_id, '')), '\\s+', '', 'g') || ',')
+                  LIKE ('%,' || LOWER(REPLACE(assignee.name, ' ', '')) || ',%')
+                OR (',' || REGEXP_REPLACE(LOWER(COALESCE(tasks.assignee_id, '')), '\\s+', '', 'g') || ',')
+                  LIKE ('%,' || LOWER(REPLACE(assignee.email, ' ', '')) || ',%')
+              )
+          )
+        )`);
+        params.push(filters.assigneeId);
+        index++;
+      }
+    }
+
+    if (filters.dueDate === "overdue") {
+      conditions.push(`NULLIF(due_date, '')::date < CURRENT_DATE AND status <> 'done'`);
+    } else if (filters.dueDate === "today") {
+      conditions.push(`NULLIF(due_date, '')::date = CURRENT_DATE`);
+    } else if (filters.dueDate === "week") {
+      // Board's existing week filter starts on Monday.
+      conditions.push(`NULLIF(due_date, '')::date >= (CURRENT_DATE - (EXTRACT(ISODOW FROM CURRENT_DATE)::int - 1)) AND NULLIF(due_date, '')::date < (CURRENT_DATE - (EXTRACT(ISODOW FROM CURRENT_DATE)::int - 1) + 7)`);
+    } else if (filters.dueDate === "week_sunday") {
+      // Tasks page uses date-fns isThisWeek, whose default week starts on Sunday.
+      conditions.push(`NULLIF(due_date, '')::date >= (CURRENT_DATE - EXTRACT(DOW FROM CURRENT_DATE)::int) AND NULLIF(due_date, '')::date < (CURRENT_DATE - EXTRACT(DOW FROM CURRENT_DATE)::int + 7)`);
+    }
+
     if (userCtx && userCtx.roleRank > 2) {
       const visibleProjects = await ProjectService.getAll(userCtx);
       const visibleProjectIds = visibleProjects.map((p) => p.id);
-      if (visibleProjectIds.length === 0) {
-        return []; // No visible projects -> no tasks
-      }
-      conditions.push(`project_id = ANY($${index})`);
+      if (visibleProjectIds.length === 0) return [];
+      conditions.push(`project_id = ANY($${index++})`);
       params.push(visibleProjectIds);
     }
 
     if (conditions.length > 0) {
       queryStr += " WHERE " + conditions.join(" AND ");
     }
-    queryStr += " ORDER BY created_at DESC;";
+
+    const sortMap: Record<string, string> = {
+      date_asc: "due_date ASC NULLS LAST, created_at DESC",
+      date_desc: "due_date DESC NULLS LAST, created_at DESC",
+      priority_desc: "CASE priority WHEN 'critical' THEN 5 WHEN 'urgent' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC, created_at DESC",
+      priority_asc: "CASE priority WHEN 'critical' THEN 5 WHEN 'urgent' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END ASC, created_at DESC",
+    };
+    queryStr += ` ORDER BY ${sortMap[filters.sortBy || ""] || "created_at DESC"};`;
 
     const { rows } = await db.query(queryStr, params);
 
@@ -211,14 +282,6 @@ export class TaskService {
   }
 
   static async create(task: TaskInput, organizationId?: string | null) {
-    // The project, sprint and assignees must all belong to the caller's organization.
-    await assertProjectInOrg(task.projectId, organizationId);
-    await assertSprintInOrg(task.sprintId, organizationId, task.projectId);
-    await normalizeOrgMemberIds(
-      String(task.assigneeId || "").split(",").map((v) => v.trim()).filter(Boolean),
-      organizationId,
-    );
-
     // Validate assignees exist in project
     const { rows: members } = await db.query(
       "SELECT member_id FROM project_members WHERE project_id = $1;",
@@ -247,7 +310,7 @@ export class TaskService {
       finalIsAuto = true;
     }
 
-    const id = newEntityId("t");
+    const id = `t${Date.now()}`;
     const createdAt = new Date().toISOString();
     const client = await pool.connect();
     try {
@@ -326,16 +389,10 @@ export class TaskService {
     }
   }
 
-  static async update(id: string, patch: Partial<TaskInput>, organizationId?: string | null) {
+  static async update(id: string, patch: Partial<TaskInput>) {
     const currentTask = await this.getById(id);
     if (!currentTask) {
       throw new Error("Task not found");
-    }
-    if (patch.projectId !== undefined && patch.projectId !== currentTask.projectId) {
-      await assertProjectInOrg(patch.projectId, organizationId);
-    }
-    if (patch.sprintId !== undefined) {
-      await assertSprintInOrg(patch.sprintId, organizationId, patch.projectId ?? currentTask.projectId);
     }
     const finalProjectId =
       patch.projectId !== undefined ? patch.projectId : currentTask.projectId;

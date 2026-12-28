@@ -18,9 +18,30 @@ const withDateRangeValidation = (schema: typeof dateRangeFields) => schema.super
   }
 });
 
-export const taskDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields.extend({ projectId: z.string().optional() })) });
+export const taskDateRangeQuerySchema = z.object({
+  query: withDateRangeValidation(dateRangeFields.extend({
+    projectId: z.string().optional(),
+    search: z.string().optional(),
+    status: z.string().optional(),
+    statusGroup: z.enum(["active", "completed"]).optional(),
+    priority: z.string().optional(),
+    assigneeId: z.string().optional(),
+    dueDate: z.enum(["all", "overdue", "today", "week", "week_sunday"]).optional(),
+    sortBy: z.enum(["default", "date_asc", "date_desc", "priority_desc", "priority_asc", "none", "asc", "desc"]).optional(),
+  }))
+});
 export const activityDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields) });
-export const teamDateRangeQuerySchema = z.object({ query: withDateRangeValidation(dateRangeFields.extend({ departmentId: z.string().optional() })) });
+export const teamDateRangeQuerySchema = z.object({
+  query: withDateRangeValidation(dateRangeFields.extend({
+    departmentId: z.string().optional(),
+    projectId: z.string().optional(),
+    search: z.string().optional(),
+    role: z.string().optional(),
+    status: z.enum(["all", "Active", "Busy", "Offline", "On Leave"]).optional(),
+    taskAssignment: z.enum(["all", "assigned", "unassigned"]).optional(),
+    performance: z.enum(["all", "high", "medium", "low"]).optional(),
+  })),
+});
 
 const projectStatusEnum = z.enum([
   "active",

@@ -252,6 +252,7 @@ router.get("/activity", validate(activityDateRangeQuerySchema), DashboardControl
 // Work Documentation Reports routes
 router.get("/documentation/reports", DocumentationController.getAll);
 router.get("/documentation/reports/summary", DocumentationController.getSummary);
+router.get("/documentation/reports/work-overview", DocumentationController.getWorkOverview);
 router.get("/documentation/reports/:id", DocumentationController.getById);
 router.post(
   "/documentation/reports",

@@ -15,6 +15,7 @@ export class DocumentationController {
         search,
         onlyMine,
         roleFilter,
+        sortBy,
       } = req.query;
 
       const userCtx = req.user
@@ -39,6 +40,7 @@ export class DocumentationController {
         search: (search as string) || undefined,
         onlyMine: onlyMine === "true",
         roleFilter: (roleFilter as any) || undefined,
+        sortBy: sortBy === "oldest" ? "oldest" : "newest",
         organizationId,
         userCtx,
       });
@@ -78,6 +80,30 @@ export class DocumentationController {
       });
 
       res.json(summary);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getWorkOverview(req: Request, res: Response, next: NextFunction) {
+    try {
+      const roleFilter = req.query.roleFilter === "employee" ? "employee" : "admin";
+      const overview = await DocumentationService.getWorkOverview(
+        req.user?.organization_id || null,
+        req.user
+          ? {
+              id: req.user.id,
+              roleName: req.user.role_name || "Teammates",
+              roleRank: req.user.role_rank || 4,
+              departmentId: req.user.department_id || null,
+              organizationId: req.user.organization_id || null,
+              isSuperAdmin: req.user.is_super_admin || false,
+              permissions: req.user.permissions || [],
+            }
+          : undefined,
+        roleFilter,
+      );
+      res.json(overview);
     } catch (error) {
       next(error);
     }
